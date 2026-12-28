@@ -30,7 +30,8 @@
     "INSTALL.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
-    "node_modules/undici"
+    "node_modules/undici",
+    "node_modules/qrcode"
   ],
   "keywords": [
     "dsh",
