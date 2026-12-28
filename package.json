@@ -61,6 +61,7 @@
   "devDependencies": {
     "dsh-provider-ui": "1.5.0",
     "esbuild": "^0.28.2",
+    "happy-dom": "^21.0.4",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
@@ -81,7 +82,7 @@
   },
   "scripts": {
     "build:client": "node tools/build-client.mjs",
-    "test": "node test/validate.mjs && node test/config-mock.mjs && node test/translate-mock.mjs && node test/gateway-mock.mjs && node test/adapter-mock.mjs && node test/protocol-conformance.mjs && node test/routes-mock.mjs && node test/index-mock.mjs && node test/client-sandbox.mjs",
+    "test": "node test/validate.mjs && node test/config-mock.mjs && node test/translate-mock.mjs && node test/gateway-mock.mjs && node test/adapter-mock.mjs && node test/protocol-conformance.mjs && node test/routes-mock.mjs && node test/index-mock.mjs && node test/client-sandbox.mjs && node test/ui-render.mjs",
     "test:live": "node test/live-gateway.mjs"
   },
   "license": "MIT",
