@@ -143,6 +143,8 @@ await t('GET /state 给出模型与账号，且绝不回传密钥', async () => 
   const raw = JSON.stringify(out.json);
   assert.ok(!raw.includes('sk-topsecret-123456'), '响应里不得出现网关密钥');
   assert.equal(out.json.hasApiKey, true);
+  assert.equal(out.json.quotaPill, true, '胶囊开关要下发给前端');
+  assert.equal(out.json.lowPointsThreshold, 100);
 });
 
 await t('providers 结果被缓存，refresh 才穿透', async () => {

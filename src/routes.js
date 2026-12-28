@@ -183,6 +183,9 @@ export function createRaccoonRoutesHandler(deps) {
       hasApiKey: cfg.apiKey !== '',
       targets: cfg.targets,
       imageMode: cfg.images.mode,
+      // 输入框胶囊的两道闸门：插件是否启用、用户是否要胶囊。前端先按 provider 门控，再读这里。
+      quotaPill: cfg.enabled && cfg.panel.showQuotaPill,
+      lowPointsThreshold: cfg.panel.lowPointsThreshold,
       models: models.map((entry) => ({
         id: entry.id,
         bare: entry.bare,

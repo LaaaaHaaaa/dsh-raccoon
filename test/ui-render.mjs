@@ -250,6 +250,59 @@ await t('账号操作按钮会打对应路由', async () => {
   assert.match(text(), /查积分完成/u);
 });
 
+await t('积分胶囊只在选中 小浣熊 模型时出现（门控）', async () => {
+  const quotaSeat = seats.find((row) => row.seat === 'conversation.input.right');
+  assert.ok(quotaSeat, '应注册输入框积分位');
+  const Gate = quotaSeat.component;
+
+  const renderGate = async (projection) => {
+    const box = window.document.createElement('div');
+    window.document.body.appendChild(box);
+    const before = requests.length;
+    const root2 = createRoot(box);
+    root2.render(React.createElement(Gate, {
+      ...hostProps,
+      useProjection: (name) => (name === 'modelSelection' ? projection : null),
+    }));
+    await settle(220);
+    return { html: box.textContent ?? '', newRequests: requests.slice(before), unmount: () => root2.unmount() };
+  };
+
+  const deepseek = await renderGate({ next: { provider: 'deepseek', model: 'deepseek-v4-pro' }, lastUsed: null });
+  assert.equal(deepseek.html.trim(), '', `DeepSeek 会话不该出现胶囊：${deepseek.html}`);
+  assert.equal(deepseek.newRequests.length, 0, `不该发状态请求：${deepseek.newRequests.join(',')}`);
+  deepseek.unmount();
+
+  const raccoon = await renderGate({ next: { provider: 'raccoon', model: 'raccoon:cn:glm-5' }, lastUsed: null });
+  assert.match(raccoon.html, /1220 分/u, `小浣熊会话应出现积分胶囊：${raccoon.html}`);
+  assert.ok(raccoon.newRequests.some((url) => url.endsWith('/plugins/dsh-raccoon/state')), '应拉取状态');
+  raccoon.unmount();
+
+  const stale = await renderGate({ next: { provider: 'qwenwork', model: 'qwen-max' }, lastUsed: { provider: 'raccoon', model: 'raccoon:cn:glm-5' } });
+  assert.equal(stale.html.trim(), '', 'next 应压过 lastUsed');
+  stale.unmount();
+
+  const bare = await renderGate(null);
+  assert.equal(bare.html.trim(), '', '没有投影时不应渲染');
+  bare.unmount();
+});
+
+await t('quotaPill 关掉后小浣熊会话也不显示胶囊', async () => {
+  const quotaSeat = seats.find((row) => row.seat === 'conversation.input.right');
+  const box = window.document.createElement('div');
+  window.document.body.appendChild(box);
+  const root3 = createRoot(box);
+  STATE.quotaPill = false;
+  root3.render(require('react').createElement(quotaSeat.component, {
+    ...hostProps,
+    useProjection: (name) => (name === 'modelSelection' ? { next: { provider: 'raccoon', model: 'raccoon:cn:glm-5' }, lastUsed: null } : null),
+  }));
+  await settle(260);
+  assert.equal((box.textContent ?? '').trim(), '', `关掉开关后不该渲染：${box.textContent}`);
+  STATE.quotaPill = true;
+  root3.unmount();
+});
+
 reactRoot.unmount();
 dispose();
 

@@ -959,21 +959,23 @@ function RaccoonSettingsPage(props) {
   );
 }
 
-function RaccoonQuotaPill() {
-  const { state, loading, reload } = useGatewayState();
+/** 纯展示层：不调任何 hook，门控决定要不要挂它。 */
+function RaccoonQuotaView({ state, loading, model, onRefresh }) {
   const accounts = state?.accounts ?? [];
   const totals = state?.totals ?? { points: 0, accounts: 0, usable: 0 };
-  const threshold = accounts.length > 0 ? totals.points / accounts.length : 0;
+  const average = accounts.length > 0 ? totals.points / accounts.length : 0;
+  const lowBelow = typeof state?.lowPointsThreshold === 'number' ? state.lowPointsThreshold : 100;
+  const currentModel = (state?.models ?? []).find((entry) => entry.id === model || entry.bare === model);
   return (
     <ComposerQuotaPill
       label={state ? `${formatPoints(totals.points)} 分` : '小浣熊'}
-      title="商汤小浣熊积分"
+      title={currentModel ? `商汤小浣熊 · ${currentModel.name || currentModel.bare}` : '商汤小浣熊积分'}
       percent={null}
       miniBars={[]}
-      tone={accounts.length === 0 ? 'idle' : (threshold < 100 ? 'warn' : 'ok')}
+      tone={accounts.length === 0 ? 'idle' : (average < lowBelow ? 'warn' : 'ok')}
       stale={loading}
       unavailable={state === null && !loading}
-      onRefresh={() => { void reload({ force: true }); }}
+      onRefresh={onRefresh}
       refreshing={loading}
     >
       <QuotaProgressBar
@@ -992,6 +994,38 @@ function RaccoonQuotaPill() {
     </ComposerQuotaPill>
   );
 }
+
+/**
+ * 输入框积分胶囊的门控。
+ *
+ * 只有当前会话选的模型属于本插件（provider `raccoon`）才渲染。
+ * `conversation.input.right` 是 per-session 的列表位，按 provider 归属，
+ * 天然同一时刻只有一个连接器的积分相关；无条件挂会让胶囊出现在
+ * DeepSeek / 千问 / WorkBuddy 的会话里，还白跑一轮 /state 轮询。
+ *
+ * 读数来自宿主的 `modelSelection` 投影——模型选择器写它、下一次请求就用它，
+ * 所以胶囊不会和实际生效的模型不一致；`next` 优先于 `lastUsed`：
+ * 刚切换还没发消息时，输入框显示的也应该是新选的那个。
+ */
+const NO_PROJECTION = () => null;
+
+function RaccoonQuotaGate(props) {
+  const useProjection = typeof props.useProjection === 'function' ? props.useProjection : NO_PROJECTION;
+  const selection = useProjection('modelSelection');
+  const current = selection?.next ?? selection?.lastUsed ?? null;
+  const { state, loading, reload } = useGatewayState({ auto: current?.provider === 'raccoon' });
+  if (current?.provider !== 'raccoon') return null;
+  if (state && state.quotaPill === false) return null;
+  return (
+    <RaccoonQuotaView
+      model={current.model}
+      state={state}
+      loading={loading}
+      onRefresh={() => { void reload({ force: true }); }}
+    />
+  );
+}
+
 
 export const name = PKG;
 export const inject = ['slots', 'locale'];
@@ -1015,7 +1049,7 @@ export function apply(ctx) {
     console.error(`[${PKG}] 设置分区注册失败:`, error);
   }
   try {
-    disposers.push(registerComposerQuotaSlot(ctx, { id: `${PKG}-quota`, order: 26 }, RaccoonQuotaPill));
+    disposers.push(registerComposerQuotaSlot(ctx, { id: `${PKG}-quota`, order: 26 }, RaccoonQuotaGate));
   } catch (error) {
     console.error(`[${PKG}] 积分胶囊注册失败:`, error);
   }
