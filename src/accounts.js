@@ -14,6 +14,11 @@ import {
   desktopHeaders,
   normalizeDeviceProfile,
   mobileGrantHeaders,
+  communityOriginOf,
+  todayInShanghai,
+  formatSessionId,
+  newTurnId,
+  agentHeaders,
   parseUserInfo,
   tokenExpiry,
   trustedDeviceHeaders,
@@ -912,6 +917,126 @@ export function createAccountPool({
     return { id, ok: true, daily, steps };
   }
 
+  /** 社区冬日打卡：今天的打卡状态（calendar）。 */
+  async function checkinCalendar(id) {
+    const account = id === undefined ? await acquire() : get(id);
+    if (account === undefined) throw new UpstreamError('账号不存在', { code: UPSTREAM_CODE.INVALID_REQUEST });
+    const cfg = getConfig();
+    const payload = await upstream.json(ENDPOINTS.activityCalendar, {
+      headers: { ...desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }), accept: 'application/json' },
+      baseUrl: communityOriginOf(cfg.baseUrl),
+      timeoutMs: cfg.timeouts.catalogMs,
+      secrets: [account.accessToken],
+    });
+    const data = payload?.data ?? {};
+    const today = todayInShanghai();
+    const cycle = (Array.isArray(data.cycles) ? data.cycles : []).find((item) => (item.days ?? []).some((day) => day.date === today));
+    const day = (cycle?.days ?? []).find((item) => item.date === today);
+    return {
+      activityStatus: data.activity_status ?? '',
+      date: today,
+      status: day?.status ?? 'unknown',
+      done: day?.status === 'checked_auto' || day?.status === 'checked_makeup',
+      consecutiveDays: cycle?.consecutive_days ?? 0,
+      makeupUsed: cycle?.makeup_used ?? 0,
+      makeupLimit: cycle?.makeup_limit ?? 0,
+      cycleStart: cycle?.cycle_start ?? '',
+      cycleEnd: cycle?.cycle_end ?? '',
+    };
+  }
+
+  /** 今天可用的活动案例（prompt / 附件）。 */
+  async function activityCase(id) {
+    const account = id === undefined ? await acquire() : get(id);
+    const cfg = getConfig();
+    const payload = await upstream.json(`${ENDPOINTS.activityCases}?activity_code=2026-winter&date=${todayInShanghai()}`, {
+      headers: desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }),
+      timeoutMs: cfg.timeouts.catalogMs,
+      secrets: [account.accessToken],
+    });
+    const cases = Array.isArray(payload?.data?.cases) ? payload.data.cases : [];
+    const task = cases.find((item) => item.available === true) ?? null;
+    if (task === null) return null;
+    return {
+      caseId: task.case_id ?? 0,
+      exampleId: task.example_id ?? '',
+      name: task.name ?? '',
+      prompt: String(task.prompt ?? ''),
+      files: Array.isArray(task.files) ? task.files : [],
+    };
+  }
+
+  /**
+   * 冬日打卡：接受协议 → 跑一次活动案例（真实对话 turn）→ 登记本地 turn → 查/结算状态。
+   * 上游若判定 `ineligible`（需要桌面端真实会话记录），如实返回，不伪造成功。
+   */
+  async function runActivityCheckin(id, { model = '' } = {}) {
+    const account = id === undefined ? await acquire() : get(id);
+    if (account === undefined) throw new UpstreamError('账号不存在', { code: UPSTREAM_CODE.INVALID_REQUEST });
+    const cfg = getConfig();
+    const community = communityOriginOf(cfg.baseUrl);
+    const headers = { ...desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }), accept: 'application/json' };
+    const calendar = await checkinCalendar(id);
+    if (calendar.done) return { id, status: 'already', message: '今天已经打过卡', calendar };
+    const task = await activityCase(id);
+    if (task === null) return { id, status: 'unavailable', message: '今天没有可用的活动案例', calendar };
+    // 1) 同意活动协议（幂等）
+    await upstream.json(ENDPOINTS.activityConsent, {
+      method: 'POST',
+      baseUrl: community,
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: { accepted: true },
+      timeoutMs: cfg.timeouts.catalogMs,
+      secrets: [account.accessToken],
+    }).catch(() => null);
+    // 2) 用活动原始提示词跑一次真实 turn（这就是「完成活动案例」）
+    const sessionId = formatSessionId(`activity-${todayInShanghai()}-${account.id}`);
+    const turnId = newTurnId();
+    const message = task.files.length > 0
+      ? `${task.prompt}\n\n参考资料：${task.files.join('\n')}`
+      : task.prompt;
+    const stream = await upstream.openStream(ENDPOINTS.chatCompletions, {
+      body: { model, stream: true, max_tokens: 800, messages: [{ role: 'user', content: message }] },
+      headers: agentHeaders(account.device, { token: account.accessToken, orgCode: account.orgCode, sessionId, turnId }),
+      signal: AbortSignal.timeout?.(180_000),
+      secrets: [account.accessToken],
+    }).catch((error) => ({ error }));
+    if (stream?.error !== undefined) {
+      return { id, status: 'error', message: `跑活动案例失败：${redact(stream.error.message, [account.accessToken])}`, calendar };
+    }
+    // 消费掉流，确保服务端记到这一轮
+    const { sseEvents } = await import('./http.js');
+    let chars = 0;
+    for await (const event of sseEvents(stream, { idleMs: 120_000, totalMs: 180_000 })) {
+      const delta = event?.choices?.[0]?.delta;
+      if (typeof delta?.content === 'string') chars += delta.content.length;
+    }
+    // 3) 登记本地活动 turn，再查/结算
+    const body = { activity_code: '2026-winter', session_id: sessionId, turn_id: turnId };
+    await upstream.json(ENDPOINTS.localTurns, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body, timeoutMs: cfg.timeouts.catalogMs, secrets: [account.accessToken] }).catch(() => null);
+    let checkin = null;
+    for (const action of ['status', 'complete']) {
+      const payload = await upstream.json(`${ENDPOINTS.localTurns}/${action}`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body,
+        timeoutMs: cfg.timeouts.catalogMs,
+        secrets: [account.accessToken],
+      }).catch(() => null);
+      checkin = payload?.data?.checkin ?? checkin;
+      if (checkin?.status === 'first_success' || checkin?.status === 'already_done') break;
+    }
+    const status = checkin?.status ?? 'unknown';
+    const after = await checkinCalendar(id).catch(() => calendar);
+    if (status === 'first_success' || status === 'already_done' || after.done) {
+      return { id, status: 'success', message: `打卡成功（连续 ${after.consecutiveDays} 天）`, receiptId: checkin?.receipt_id ?? '', chars, calendar: after };
+    }
+    if (status === 'ineligible') {
+      return { id, status: 'ineligible', message: '上游判定该次 turn 不符合活动资格（需要桌面端真实会话记录）', calendar: after };
+    }
+    return { id, status, message: `上游返回 ${status}（活动案例已跑完 ${chars} 字，但未计入打卡）`, calendar: after };
+  }
+
   /** 读每日签到状态（官方 setting_info 里的 daily_point_claim）。 */
   async function checkinStatus(id) {
     const account = id === undefined ? await acquire() : get(id);
@@ -1080,6 +1205,9 @@ export function createAccountPool({
     probeDesktop,
     checkinStatus,
     claimDaily,
+  checkinCalendar,
+  activityCase,
+  runActivityCheckin,
     runAutoTasks,
     fetchBills,
     fetchTasks,

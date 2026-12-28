@@ -53,6 +53,9 @@ function build({ jsonHandler } = {}) {
       if (path.includes('user_info')) return { code: 0, data: { id: 'uid-1', name: '小浣熊 A' } };
       if (path.includes('setting_info')) return { code: 0, data: { daily_point_claim: { enabled: true, status: 'claimable', points: 300 } } };
       if (path.includes('points/v1/tasks')) return { code: 0, data: { invite: { invite_code: 'INV-1', register_reward_points: 3000, registered_invitee_count: 0, remaining_reward_invitees: 20 }, new_user_task_states: [{ key: 'desktop_login', status: 'completed' }] } };
+      if (path.includes('community/v1/activities/2026-winter/checkin/calendar')) return { code: 0, data: { activity_status: 'active', cycles: [{ cycle_start: '2026-12-28', cycle_end: '2027-01-03', consecutive_days: 2, makeup_used: 0, makeup_limit: 2, days: [{ date: new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(Date.now()), status: 'today' }] }] } };
+      if (path.includes('activity_cases/local_turns')) return { code: 0, data: { activity_code: '2026-winter', session_id: 's', turn_id: 't', checkin: { status: 'ineligible' } } };
+      if (path.includes('activity_cases')) return { code: 0, data: { activity_code: '2026-winter', cases: [{ case_id: 1, example_id: 'e', name: '案例', prompt: '做一件事', files: [], available: true }] } };
       if (path.includes('points/v2/bills')) return { code: 0, data: { items: [{ bill_id: 'b1', points: -4, event_name: '任务消耗', created_at: '2026-12-28T10:00:00+08:00', biz_type: 'desktop' }] } };
       return { code: 0, data: {} };
     }),
@@ -144,6 +147,15 @@ await t('登录三条路由转发到登录管理器', async () => {
   const bad = await call('/plugins/dsh-raccoon/login/code', { method: 'POST', body: { code: 'BAD' } });
   assert.equal(bad.status, 400);
   assert.deepEqual(env.loginCalls.filter((c) => c.startsWith('code:')), ['code:OK-1', 'code:BAD']);
+});
+
+await t('冬日打卡：日历与一键打卡（如实回报 ineligible）', async () => {
+  const calendar = await call('/plugins/dsh-raccoon/checkin/calendar');
+  assert.equal(calendar.status, 200);
+  assert.equal(calendar.json.date, new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(Date.now()));
+  const out = await call('/plugins/dsh-raccoon/checkin/run', { method: 'POST', body: {} });
+  assert.equal(out.status, 200);
+  assert.ok(['success', 'ineligible', 'unknown', 'unavailable', 'already'].includes(out.json.status), JSON.stringify(out.json));
 });
 
 await t('活动与诊断：签到状态 + 新手任务 + 邀请码', async () => {

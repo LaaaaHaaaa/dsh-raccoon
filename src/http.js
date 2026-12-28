@@ -183,13 +183,14 @@ export function createUpstream({ getConfig, logger, fetchImpl }) {
   }
 
   /** 一次性 JSON 请求。headers 由调用方按官方形状给全。 */
-  async function json(path, { method = 'GET', body, headers = {}, signal, timeoutMs, secrets = [] } = {}) {
+  async function json(path, { method = 'GET', body, headers = {}, signal, timeoutMs, secrets = [], baseUrl: baseOverride = '' } = {}) {
     const cfg = getConfig() || {};
     const budget = timeoutMs ?? cfg.timeouts?.catalogMs ?? 20_000;
     const gate = timed(signal, budget, `上游 ${method} ${path}`);
     const started = Date.now();
     try {
-      const response = await doFetch(`${baseUrl()}${path}`, {
+      const origin = typeof baseOverride === 'string' && baseOverride !== '' ? baseOverride.replace(/\/+$/, '') : baseUrl();
+      const response = await doFetch(`${origin}${path}`, {
         method,
         headers: {
           ...headers,
@@ -258,7 +259,8 @@ export function createUpstream({ getConfig, logger, fetchImpl }) {
     const gate = timed(signal, cfg.timeouts?.headerMs ?? 30_000, '上游响应头');
     const started = Date.now();
     try {
-      const response = await doFetch(`${baseUrl()}${path}`, {
+      const origin = typeof baseOverride === 'string' && baseOverride !== '' ? baseOverride.replace(/\/+$/, '') : baseUrl();
+      const response = await doFetch(`${origin}${path}`, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json', accept: 'text/event-stream' },
         body: JSON.stringify(body),

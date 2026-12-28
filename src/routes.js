@@ -317,6 +317,22 @@ export function createRaccoonRoutesHandler(deps) {
         sendJson(res, 200, { results });
         return true;
       }
+      if (method === 'GET' && sub === '/checkin/calendar') {
+        const id = queryOf(req.url).get('accountId') ?? undefined;
+        sendJson(res, 200, await pool.checkinCalendar(id));
+        return true;
+      }
+      if (method === 'POST' && sub === '/checkin/run') {
+        const body = await readJsonBody(req);
+        const id = typeof body.accountId === 'string' && body.accountId !== '' ? body.accountId : undefined;
+        let model = typeof body.model === 'string' ? body.model : '';
+        if (model === '') {
+          const entries = await catalog.list().catch(() => []);
+          model = entries[0]?.id ?? '';
+        }
+        sendJson(res, 200, await pool.runActivityCheckin(id, { model }));
+        return true;
+      }
       if (method === 'GET' && sub === '/activities') {
         const id = queryOf(req.url).get('accountId') ?? undefined;
         const [tasks, checkin] = await Promise.all([
@@ -435,6 +451,15 @@ export function createRaccoonRoutesHandler(deps) {
             } catch (error) {
               sendJson(res, 409, { ok: false, message: redact(error?.message ?? String(error)) });
             }
+            return true;
+          }
+          case 'checkin-calendar': {
+            sendJson(res, 200, { ok: true, calendar: await pool.checkinCalendar(id) });
+            return true;
+          }
+          case 'checkin-activity': {
+            const entries = await catalog.list().catch(() => []);
+            sendJson(res, 200, await pool.runActivityCheckin(id, { model: entries[0]?.id ?? '' }));
             return true;
           }
           case 'claim-daily': {

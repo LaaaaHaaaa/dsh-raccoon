@@ -1011,6 +1011,8 @@ function ActivitiesTab({ state, reload }) {
   const [busy, setBusy] = useState(false);
   const [taskReport, setTaskReport] = useState([]);
   const [captchaParam, setCaptchaParam] = useState('');
+  const [calendar, setCalendar] = useState(null);
+  const [checkinResult, setCheckinResult] = useState('');
   const allClaimed = (data?.tasks?.newUserTasks ?? []).every((task) => task.status === 'completed');
   const load = useCallback(async () => {
     setBusy(true);
@@ -1023,7 +1025,26 @@ function ActivitiesTab({ state, reload }) {
       setBusy(false);
     }
   }, []);
-  useEffect(() => { void load(); }, [load]);
+  const loadCalendar = useCallback(async () => {
+    try { setCalendar(await api('/checkin/calendar')); } catch { /* 忽略 */ }
+  }, []);
+
+  useEffect(() => { void load(); void loadCalendar(); }, [load, loadCalendar]);
+
+  const doCheckin = useCallback(async () => {
+    setBusy(true);
+    setCheckinResult('');
+    try {
+      const out = await api('/checkin/run', { method: 'POST', body: {} });
+      setCheckinResult(out.status === 'success' ? `打卡成功${out.message ? ` · ${out.message}` : ''}` : `未计入：${out.status} · ${out.message ?? ''}`);
+      setCalendar(out.calendar ?? null);
+      await load();
+    } catch (e) {
+      setCheckinResult(`打卡失败：${errText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [load]);
 
   const claimWithCaptcha = useCallback(async () => {
     setBusy(true);
@@ -1070,7 +1091,36 @@ function ActivitiesTab({ state, reload }) {
 
   return (
     <Stack gap="0.9rem">
-      <SettingsGroup title="活动">
+      <SettingsGroup title="冬日打卡（社区活动）">
+        <SettingsRow
+          title="今日打卡"
+          sub
+          description={calendar === null
+              ? '还没读取打卡状态'
+              : calendar.done
+                ? `今天已打卡 · 连续 ${calendar.consecutiveDays} 天`
+                : `${calendar.date} 可打卡 · 连续 ${calendar.consecutiveDays} 天 · 补签 ${calendar.makeupUsed}/${calendar.makeupLimit}`}
+          control={(
+            <Row gap="0.4rem" wrap>
+              <Button size="sm" variant="ghost" loading={busy} onClick={() => { void load(); }}>刷新</Button>
+              <Button size="sm" variant="primary" loading={busy} onClick={() => { void doCheckin(); }}>
+                {calendar?.done ? '再跑一次' : '一键打卡'}
+              </Button>
+            </Row>
+          )}
+        />
+        {checkinResult !== '' ? (
+          <Notice kind={checkinResult.startsWith('打卡成功') ? 'ok' : 'warn'} title={checkinResult} />
+        ) : null}
+        <SettingsRow
+          title="它是怎么打的"
+          sub
+          description="官方「2026-winter 冬日打卡」要求用桌面端跑一次当天活动案例并登记本地 turn。插件会用活动原始提示词跑一次真实对话、登记 turn，再结算；上游若判定需要桌面端真实会话，会如实报 ineligible。"
+          control={<Text size="sm" mono>{calendar?.cycleStart ?? ''}~{calendar?.cycleEnd ?? ''}</Text>}
+        />
+      </SettingsGroup>
+
+      <SettingsGroup title="积分每日签到">
         <SettingsRow
           title="每日签到"
           sub

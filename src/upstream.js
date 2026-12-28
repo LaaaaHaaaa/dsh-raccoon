@@ -29,6 +29,11 @@ export const ENDPOINTS = Object.freeze({
   tasks: '/api/web/points/v1/tasks',
   dailyClaimPrepare: '/api/web/points/v2/daily-claim/prepare',
   dailyClaim: '/api/web/points/v2/daily-claim',
+  // 社区打卡活动（不同 origin：community.xiaohuanxiong.com）
+  activityCalendar: '/api/web/community/v1/activities/2026-winter/checkin/calendar',
+  activityConsent: '/api/web/community/v1/winter/consent',
+  activityCases: '/api/web/office/v3/activity_cases',
+  localTurns: '/api/web/office/v3/activity_cases/local_turns',
   balance: '/api/web/points/v1/balance',
   chatCompletions: '/api/web/llm/v2/chat/completions',
 });
@@ -128,6 +133,23 @@ export function webHeaders(token = '', orgCode = '') {
   };
   if (token !== '') headers.authorization = `Bearer ${token}`;
   return headers;
+}
+
+/** 社区域名（由主站派生：xiaohuanxiong.com → community.xiaohuanxiong.com）。 */
+export function communityOriginOf(site) {
+  try {
+    const url = new URL(String(site || 'https://xiaohuanxiong.com'));
+    const host = url.hostname;
+    if (host.startsWith('community.')) return `${url.protocol}//${host}`;
+    return `${url.protocol}//community.${host}`;
+  } catch {
+    return 'https://community.xiaohuanxiong.com';
+  }
+}
+
+/** 北京时间当天日期（YYYY-MM-DD）。 */
+export function todayInShanghai() {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(Date.now());
 }
 
 /** 二维码内容（微信扫的那个地址）。 */

@@ -81,6 +81,22 @@ DSH 会话
 
 实测（2026-12-28，两个 IAM 号）：`keepAliveAll` 2/2 成功，步进 `heartbeat+verify`。
 
+## 冬日打卡（社区活动，不是积分签到）
+
+官方真正的「签到」是社区活动 `2026-winter`，走 `community.xiaohuanxiong.com`：
+
+| 步骤 | 接口 | 实测 |
+| --- | --- | --- |
+| 打卡日历 | `GET /api/web/community/v1/activities/2026-winter/checkin/calendar` | 200，当天 `status=today`、连续天数、补签 0/2 |
+| 同意协议 | `POST /api/web/community/v1/winter/consent {accepted:true}` | 200 |
+| 今日案例 | `GET /api/web/office/v3/activity_cases?activity_code=2026-winter&date=…` | 200，返回 prompt 与附件 |
+| 登记本地 turn | `POST /api/web/office/v3/activity_cases/local_turns {activity_code,session_id,turn_id}` | 200 |
+| 查询 / 结算 | `POST …/local_turns/status`、`…/complete` | 200，但 `checkin.status = ineligible` |
+
+**结论**：接口层都能通，但 `local_turns` 判定 `ineligible` —— 上游要求「桌面端真实会话记录」（native 侧建的 session/turn），
+纯 HTTP 伪造的 session/turn 不被认可；跑过活动案例也不计入。插件因此提供：日历展示 + 一键打卡（会真实跑一次案例再登记），
+结果如实回报（success / ineligible），不伪造成功。
+
 ## 任务与签到领取
 
 | 步骤 | 接口 | 实测 |
