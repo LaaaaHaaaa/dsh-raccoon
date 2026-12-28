@@ -104,7 +104,6 @@ export const CONFIG_DEFAULTS = Object.freeze({
 const effortMapShape = z
   .dict(z.string())
   .default({ ...CONFIG_DEFAULTS.reasoning.effortMap })
-  .volatile()
   .description('DSH 思考档位 → 小浣熊 raccoon_thinking_level（off / level_1 … level_5）');
 
 export const Config = z.object({
@@ -123,17 +122,17 @@ export const Config = z.object({
       callbackPort: z
         .number()
         .default(CONFIG_DEFAULTS.login.callbackPort)
-        .volatile()
+        
         .description('浏览器授权回调的本地端口（127.0.0.1），被占用时自动换一个'),
       sessionTtlMinutes: z
         .number()
         .default(CONFIG_DEFAULTS.login.sessionTtlMinutes)
-        .volatile()
+        
         .description('登录会话有效期（分钟）'),
       appName: z
         .string()
         .default(CONFIG_DEFAULTS.login.appName)
-        .volatile()
+        
         .description('授权页显示的应用名'),
     })
     .default({ ...CONFIG_DEFAULTS.login })
@@ -144,32 +143,32 @@ export const Config = z.object({
       autoSelect: z
         .union([z.const('round-robin'), z.const('first'), z.const('least-used')])
         .default(CONFIG_DEFAULTS.accounts.autoSelect)
-        .volatile()
+        
         .description('多账号自动选号策略'),
       keepAliveMinutes: z
         .number()
         .default(CONFIG_DEFAULTS.accounts.keepAliveMinutes)
-        .volatile()
+        
         .description('可信设备心跳与令牌保活间隔（分钟，0 = 关闭周期保活；是否刷新令牌由「自动保活」总开关控制）'),
       autoKeepAlive: z
         .boolean()
         .default(CONFIG_DEFAULTS.accounts.autoKeepAlive)
-        .volatile()
+        
         .description('自动保活与自动刷新令牌总开关：关闭后不做任何周期/手动保活，也不在任何情况下刷新令牌（适合多电脑共用一号，只让一台保活）'),
       refreshBeforeExpiryMinutes: z
         .number()
         .default(CONFIG_DEFAULTS.accounts.refreshBeforeExpiryMinutes)
-        .volatile()
+        
         .description('令牌到期前多少分钟自动刷新（0 = 只在 401 时刷新；「自动保活」关闭时不刷新）'),
       grantDesktopPoints: z
         .boolean()
         .default(CONFIG_DEFAULTS.accounts.grantDesktopPoints)
-        .volatile()
+        
         .description('登录成功后自动领一次桌面端登录积分（官方幂等：首登 +3000）'),
       writeBackDesktop: z
         .boolean()
         .default(CONFIG_DEFAULTS.accounts.writeBackDesktop)
-        .volatile()
+        
         .description('从桌面端导入的账号在刷新令牌后写回 ~/.box-agent/config/auth.json（避免客户端掉登录）'),
     })
     .default({ ...CONFIG_DEFAULTS.accounts })
@@ -177,11 +176,11 @@ export const Config = z.object({
     .description('账号池'),
   generation: z
     .object({
-      contextWindow: z.number().default(CONFIG_DEFAULTS.generation.contextWindow).volatile().description('上游未下发 context_window 时的默认上下文长度（token）'),
-      maxOutputTokens: z.number().default(CONFIG_DEFAULTS.generation.maxOutputTokens).volatile().description('调用方未指定 maxTokens 时下发的输出上限；0 表示不带'),
-      defaultEffort: z.string().default(CONFIG_DEFAULTS.generation.defaultEffort).volatile().description('默认思考档位（low / medium / high…）；留空沿用上游默认'),
-      temperature: z.number().default(CONFIG_DEFAULTS.generation.temperature).volatile().description('默认温度；null 表示不下发'),
-      sendMaxTokens: z.boolean().default(CONFIG_DEFAULTS.generation.sendMaxTokens).volatile().description('是否下发 max_tokens'),
+      contextWindow: z.number().default(CONFIG_DEFAULTS.generation.contextWindow).description('上游未下发 context_window 时的默认上下文长度（token）'),
+      maxOutputTokens: z.number().default(CONFIG_DEFAULTS.generation.maxOutputTokens).description('调用方未指定 maxTokens 时下发的输出上限；0 表示不带'),
+      defaultEffort: z.string().default(CONFIG_DEFAULTS.generation.defaultEffort).description('默认思考档位（low / medium / high…）；留空沿用上游默认'),
+      temperature: z.number().default(CONFIG_DEFAULTS.generation.temperature).description('默认温度；null 表示不下发'),
+      sendMaxTokens: z.boolean().default(CONFIG_DEFAULTS.generation.sendMaxTokens).description('是否下发 max_tokens'),
     })
     .default({ ...CONFIG_DEFAULTS.generation })
     .volatile()
@@ -191,19 +190,19 @@ export const Config = z.object({
       mode: z
         .union([z.const('auto'), z.const('on'), z.const('off')])
         .default(CONFIG_DEFAULTS.images.mode)
-        .volatile()
+        
         .description('图片输入：auto 跟随目录能力；on 强制按视觉通道发图；off 一律转文字占位'),
-      maxImages: z.number().default(CONFIG_DEFAULTS.images.maxImages).volatile().description('单次请求最多图片张数'),
-      maxPerImageBytes: z.number().default(CONFIG_DEFAULTS.images.maxPerImageBytes).volatile().description('单张图片字节上限'),
-      maxTotalBytes: z.number().default(CONFIG_DEFAULTS.images.maxTotalBytes).volatile().description('单次请求图片总字节上限'),
-      pixelBudget: z.number().default(CONFIG_DEFAULTS.images.pixelBudget).volatile().description('单张图片像素预算'),
+      maxImages: z.number().default(CONFIG_DEFAULTS.images.maxImages).description('单次请求最多图片张数'),
+      maxPerImageBytes: z.number().default(CONFIG_DEFAULTS.images.maxPerImageBytes).description('单张图片字节上限'),
+      maxTotalBytes: z.number().default(CONFIG_DEFAULTS.images.maxTotalBytes).description('单次请求图片总字节上限'),
+      pixelBudget: z.number().default(CONFIG_DEFAULTS.images.pixelBudget).description('单张图片像素预算'),
     })
     .default({ ...CONFIG_DEFAULTS.images })
     .volatile()
     .description('图片输入策略'),
   reasoning: z
     .object({
-      enabled: z.boolean().default(CONFIG_DEFAULTS.reasoning.enabled).volatile().description('允许下发思考档位'),
+      enabled: z.boolean().default(CONFIG_DEFAULTS.reasoning.enabled).description('允许下发思考档位'),
       effortMap: effortMapShape,
     })
     .default({ ...CONFIG_DEFAULTS.reasoning, effortMap: { ...CONFIG_DEFAULTS.reasoning.effortMap } })
@@ -211,56 +210,56 @@ export const Config = z.object({
     .description('思考档位映射'),
   timeouts: z
     .object({
-      headerMs: z.number().default(CONFIG_DEFAULTS.timeouts.headerMs).volatile().description('等待响应头超时（毫秒）'),
-      idleMs: z.number().default(CONFIG_DEFAULTS.timeouts.idleMs).volatile().description('流空闲超时（毫秒）'),
-      totalMs: z.number().default(CONFIG_DEFAULTS.timeouts.totalMs).volatile().description('单次请求总时长上限（毫秒）'),
-      catalogMs: z.number().default(CONFIG_DEFAULTS.timeouts.catalogMs).volatile().description('目录 / 面板接口超时（毫秒）'),
+      headerMs: z.number().default(CONFIG_DEFAULTS.timeouts.headerMs).description('等待响应头超时（毫秒）'),
+      idleMs: z.number().default(CONFIG_DEFAULTS.timeouts.idleMs).description('流空闲超时（毫秒）'),
+      totalMs: z.number().default(CONFIG_DEFAULTS.timeouts.totalMs).description('单次请求总时长上限（毫秒）'),
+      catalogMs: z.number().default(CONFIG_DEFAULTS.timeouts.catalogMs).description('目录 / 面板接口超时（毫秒）'),
     })
     .default({ ...CONFIG_DEFAULTS.timeouts })
     .volatile()
     .description('超时策略'),
   retry: z
     .object({
-      maxAttempts: z.number().default(CONFIG_DEFAULTS.retry.maxAttempts).volatile().description('额外重试次数（0 = 不重试）'),
-      baseMs: z.number().default(CONFIG_DEFAULTS.retry.baseMs).volatile().description('退避基数（毫秒）'),
-      maxMs: z.number().default(CONFIG_DEFAULTS.retry.maxMs).volatile().description('单次退避上限（毫秒）'),
+      maxAttempts: z.number().default(CONFIG_DEFAULTS.retry.maxAttempts).description('额外重试次数（0 = 不重试）'),
+      baseMs: z.number().default(CONFIG_DEFAULTS.retry.baseMs).description('退避基数（毫秒）'),
+      maxMs: z.number().default(CONFIG_DEFAULTS.retry.maxMs).description('单次退避上限（毫秒）'),
     })
     .default({ ...CONFIG_DEFAULTS.retry })
     .volatile()
     .description('重试策略'),
   pacing: z
     .object({
-      enabled: z.boolean().default(CONFIG_DEFAULTS.pacing.enabled).volatile().description('启用发送节流'),
-      minIntervalMs: z.number().default(CONFIG_DEFAULTS.pacing.minIntervalMs).volatile().description('两次请求最小间隔（毫秒，0 = 关闭）'),
+      enabled: z.boolean().default(CONFIG_DEFAULTS.pacing.enabled).description('启用发送节流'),
+      minIntervalMs: z.number().default(CONFIG_DEFAULTS.pacing.minIntervalMs).description('两次请求最小间隔（毫秒，0 = 关闭）'),
     })
     .default({ ...CONFIG_DEFAULTS.pacing })
     .volatile()
     .description('节流'),
   proxy: z
     .object({
-      url: z.string().default(CONFIG_DEFAULTS.proxy.url).volatile().description('访问上游所用代理（http:// / socks5://），留空直连；需要 undici'),
+      url: z.string().default(CONFIG_DEFAULTS.proxy.url).description('访问上游所用代理（http:// / socks5://），留空直连；需要 undici'),
     })
     .default({ ...CONFIG_DEFAULTS.proxy })
     .volatile()
     .description('出站代理'),
   panel: z
     .object({
-      showQuotaPill: z.boolean().default(CONFIG_DEFAULTS.panel.showQuotaPill).volatile().description('输入框旁显示积分胶囊（仅小浣熊模型会话）'),
-      quotaRefreshMinutes: z.number().default(CONFIG_DEFAULTS.panel.quotaRefreshMinutes).volatile().description('积分与账号状态后台刷新间隔（分钟，0 = 不自动刷新）'),
-      lowPointsThreshold: z.number().default(CONFIG_DEFAULTS.panel.lowPointsThreshold).volatile().description('可用积分低于该值时胶囊变警示色'),
-      showModelLocks: z.boolean().default(CONFIG_DEFAULTS.panel.showModelLocks).volatile().description('展示模型级限流状态'),
+      showQuotaPill: z.boolean().default(CONFIG_DEFAULTS.panel.showQuotaPill).description('输入框旁显示积分胶囊（仅小浣熊模型会话）'),
+      quotaRefreshMinutes: z.number().default(CONFIG_DEFAULTS.panel.quotaRefreshMinutes).description('积分与账号状态后台刷新间隔（分钟，0 = 不自动刷新）'),
+      lowPointsThreshold: z.number().default(CONFIG_DEFAULTS.panel.lowPointsThreshold).description('可用积分低于该值时胶囊变警示色'),
+      showModelLocks: z.boolean().default(CONFIG_DEFAULTS.panel.showModelLocks).description('展示模型级限流状态'),
     })
     .default({ ...CONFIG_DEFAULTS.panel })
     .volatile()
     .description('面板与额度'),
   catalog: z
     .object({
-      ttlMs: z.number().default(CONFIG_DEFAULTS.catalog.ttlMs).volatile().description('模型目录缓存时长（毫秒）'),
-      includeHidden: z.boolean().default(CONFIG_DEFAULTS.catalog.includeHidden).volatile().description('把上游 visible:false 的默认 / 内部模型也列出来'),
+      ttlMs: z.number().default(CONFIG_DEFAULTS.catalog.ttlMs).description('模型目录缓存时长（毫秒）'),
+      includeHidden: z.boolean().default(CONFIG_DEFAULTS.catalog.includeHidden).description('把上游 visible:false 的默认 / 内部模型也列出来'),
       disabledModels: z
         .array(z.string())
         .default([])
-        .volatile()
+        
         .description('在 DSH 里停用的模型（仍保留在目录里，只是不暴露给选择器）'),
     })
     .default({ ...CONFIG_DEFAULTS.catalog })
@@ -268,8 +267,8 @@ export const Config = z.object({
     .description('模型目录'),
   debug: z
     .object({
-      logRequests: z.boolean().default(CONFIG_DEFAULTS.debug.logRequests).volatile().description('在 DSH 日志里打印每次请求'),
-      logStreamErrors: z.boolean().default(CONFIG_DEFAULTS.debug.logStreamErrors).volatile().description('打印流中断细节'),
+      logRequests: z.boolean().default(CONFIG_DEFAULTS.debug.logRequests).description('在 DSH 日志里打印每次请求'),
+      logStreamErrors: z.boolean().default(CONFIG_DEFAULTS.debug.logStreamErrors).description('打印流中断细节'),
     })
     .default({ ...CONFIG_DEFAULTS.debug })
     .volatile()
