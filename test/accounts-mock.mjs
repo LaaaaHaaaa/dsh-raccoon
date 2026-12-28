@@ -285,10 +285,4 @@ if (fail.length > 0) {
   console.error(`accounts-mock: ${fail.length} 项失败`);
   process.exit(1);
 }
-// 清理测试留下的文件
-try {
-  fs.rmSync(path.join(os.homedir(), '.dsh', 'raccoon-accounts.json'), { force: true });
-} catch {
-  /* 忽略 */
-}
 console.log('accounts-mock: 全部通过');

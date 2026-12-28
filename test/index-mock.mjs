@@ -3,6 +3,12 @@ import './_peer-resolve.mjs';
 import assert from 'node:assert/strict';
 
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+// 隔离插件状态与账号文件，避免读到本机真实账号。
+process.env.RACCOON_STATE_FILE = path.join(os.tmpdir(), `raccoon-state-index-${process.pid}.json`);
+process.env.RACCOON_ACCOUNTS_FILE = path.join(os.tmpdir(), `raccoon-accounts-index-${process.pid}.json`);
 
 const plugin = await import('../src/index.js');
 const { makeAccount } = await import('./_env.mjs');

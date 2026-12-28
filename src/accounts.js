@@ -97,8 +97,8 @@ export function createAccountPool({
   upstream,
   getConfig,
   logger,
-  statePath = path.join(os.homedir(), '.dsh', 'dsh-raccoon-state.json'),
-  filePath = path.join(os.homedir(), '.dsh', 'raccoon-accounts.json'),
+  statePath = process.env.RACCOON_STATE_FILE?.trim() || path.join(os.homedir(), '.dsh', 'dsh-raccoon-state.json'),
+  filePath = process.env.RACCOON_ACCOUNTS_FILE?.trim() || path.join(os.homedir(), '.dsh', 'raccoon-accounts.json'),
 }) {
   const fileStore = createFileStore(filePath);
   /** 插件状态：池开关与「当前选用」账号（不进凭据库，纯界面偏好）。 */
