@@ -1,0 +1,8 @@
+# 挂载 dsh-raccoon（商汤小浣熊模型提供方，经 workbuddy2api 网关反代）。
+#
+# 说明：本插件注册 provider `raccoon`。若同时装了直连 WorkBuddy 的
+# dsh-connect-workbuddy，两者 provider 不同名，可以并存；但请避免在
+# 同一网关上再叠加第二个反代插件，以免模型目录重复。
+- insert:
+    - id: llm-raccoon
+      name: dsh-raccoon

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SenseTime Raccoon",
+    "description": "SenseTime Raccoon model provider for DSH, reverse-proxied through a workbuddy2api gateway: model catalog, thinking levels, image input, account and points panel, gateway-hosted actions.",
+    "detail": "docs/DETAIL.md"
+  }
+}

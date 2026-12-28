@@ -1,0 +1,91 @@
+{
+  "name": "dsh-raccoon",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "商汤小浣熊（SenseTime Raccoon）的 DeepSeek Harness 模型提供方：经 workbuddy2api 网关反代，提供模型目录、思考档位、图片输入、账号池与积分额度面板、网关托管操作（签到 / 余额 / 探活 / 请求日志）",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LaaaaHaaaa/dsh-raccoon.git"
+  },
+  "main": "./src/index.js",
+  "engines": {
+    "dsh": ">=0.2.5 <0.4.0",
+    "node": ">=24.0.0"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "INSTALL.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "node_modules/undici"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "raccoon",
+    "商汤小浣熊",
+    "workbuddy2api",
+    "model-provider",
+    "reverse-proxy"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.20.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-llm": {
+      "optional": false
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": false
+    }
+  },
+  "devDependencies": {
+    "dsh-provider-ui": "1.5.0",
+    "esbuild": "^0.28.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "scripts": {
+    "build:client": "node tools/build-client.mjs",
+    "test": "node test/validate.mjs && node test/config-mock.mjs && node test/translate-mock.mjs && node test/gateway-mock.mjs && node test/adapter-mock.mjs && node test/protocol-conformance.mjs && node test/routes-mock.mjs && node test/index-mock.mjs && node test/client-sandbox.mjs",
+    "test:live": "node test/live-gateway.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "undici": "^8.14.1"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "商汤小浣熊",
+    "description": "商汤小浣熊（SenseTime Raccoon）模型提供方：经 workbuddy2api 网关反代，提供模型目录、思考档位、图片输入、账号与积分面板、网关托管操作。",
+    "detail": "docs/DETAIL.md"
+  }
+}
