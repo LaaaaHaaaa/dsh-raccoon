@@ -1,108 +1,119 @@
 # 商汤小浣熊 · 细节说明
 
-面向使用者与二次开发者的补充文档。安装步骤见 [INSTALL.md](../INSTALL.md)，功能总览见 [README.md](../README.md)。
+面向使用者与二次开发者的补充文档。安装见 [INSTALL.md](../INSTALL.md)，功能总览见 [README.md](../README.md)。
 
-## 链路
+## 直连架构
 
 ```
 DSH 会话
   └─ provider `raccoon`（本插件 RaccoonAdapter）
-       └─ POST {baseUrl}/v1/chat/completions  stream=true   ← OpenAI 兼容
-       └─ GET  {baseUrl}/v1/models
-       └─ GET/POST {baseUrl}/panel/api/*                    ← 面板只读与快捷操作
-            └─ workbuddy2api 网关（账号池 / 令牌刷新 / 代理 / 官方桌面端 TLS 指纹）
-                 └─ 商汤小浣熊官方接口
+       ├─ 账号池：选号 / 刷新令牌 / 设备心跳
+       ├─ 目录：GET /api/web/llm/v2/model_catalog
+       └─ 对话：POST /api/web/llm/v2/chat/completions（SSE）
+            └─ https://xiaohuanxiong.com 官方接口
 ```
 
-`baseUrl` 指网关根，不带 `/v1` 或 `/panel`（填了也会被规范化掉）。
-鉴权统一用一个 Bearer 密钥，`/v1` 与 `/panel/api` 共用。
+没有任何中间网关。登录、凭据、选号、额度都在插件 Host 进程内完成。
 
-## 模型目录口径
+## 登录链路
 
-网关 `/v1/models` 的一条小浣熊模型形如：
+1. `POST /plugins/dsh-raccoon/login/start`
+   - Host 在 `127.0.0.1:<callbackPort>` 起一次性 HTTP 服务（端口占用自动换随机）；
+   - 生成 `state`（32 位 hex）与授权地址：
+     `https://xiaohuanxiong.com/authorize?login_source=desktop&appname=商汤小浣熊&desktop_callback=loopback&redirect=http://127.0.0.1:<port>/auth/callback&state=<state>`
+2. 用户在浏览器完成官方登录，官方 302 回 `redirect?code=...&state=...`；
+3. Host 校验 `state`（不匹配直接 400，且不换令牌），随后
+   `POST /api/web/auth/v1/login_with_authorization_code { authorization_code }` 换双令牌；
+4. `GET /api/web/auth/v1/user_info` 取 `id` / `name` / `office_identity` / `trusted_device.device_id`；
+5. `POST /api/web/auth/v1/devices_current_bind` 绑定可信设备（IAM 令牌跳过），
+   `POST /api/web/desktop/v1/login/points/grant` 领桌面端登录积分，`GET /api/web/points/v1/balance` 查余额；
+6. 写账号池。面板用 `GET /login/poll?sessionId=` 轮询进度。
+
+失败容错：绑设备 / 领积分 / 查余额失败都不阻断登录；换令牌失败或用户信息缺 id 才算失败。
+
+## 请求头形状
+
+两套 profile，都是从官方客户端采集的形状：
+
+| 场景 | 关键头 |
+| --- | --- |
+| 控制面（登录 / 刷新 / 用户信息 / 设备 / 目录 / 余额） | `user-agent: node`、`accept: */*`、`accept-language: *`、`sec-fetch-mode: cors`、`accept-encoding: br, gzip, deflate`；JSON 请求加 `content-type`；企业号加 `x-org-code` |
+| 推理面（对话） | `user-agent: AsyncOpenAI/Python 2.8.0`、Title-Case `X-Stainless-*`、`X-Stainless-Async: async:asyncio`、`X-RACCOON-Session-ID: acp-v1-<base64(uuid)>`、`X-RACCOON-Turn-ID`、`X-RACCOON-Title: Box-Agent`、小写 `x-client-*`、`x-stainless-read-timeout: 1200.0` |
+| 可信设备绑定 / 心跳 | `x-client-platform: desktop-<os>`、`x-client-device-id`、`x-client-version`、`x-request-id` |
+| 移动端领分 | `x-client-platform: app-android`、`x-client-version: v1.1.4`、`x-client-device-id`、`x-requested-with: com.xiaohuanxiong.office`、`origin/referer: https://localhost` |
+
+`X-RACCOON-Session-ID` 由 DSH 的 `sessionId` 做 sha256 派生，同一会话稳定，账单里能看到对应的
+`biz_id`。
+
+## 模型目录与思考档位
+
+官方目录形状（`categories[].type === 'chat'`）：
 
 ```json
-{
-  "id": "raccoon:cn:glm-5",
-  "name": "GLM-5",
-  "description": "[x0.29] 通用对话",
-  "supports_reasoning": true,
-  "supports_tool_call": true,
-  "supports_images": false,
-  "reasoning_supported_efforts": ["low", "medium", "high", "xhigh"],
-  "reasoning_default_effort": "high",
-  "max_allowed_size": 200000
-}
+{ "model_name": "glm-5", "description": "GLM-5", "visible": true,
+  "params": { "context_window": 200000, "max_output_tokens": 32768,
+              "raccoon_thinking": { "managed": true, "supported": true, "can_disable": true,
+                                    "display_levels": [{ "value": "level_1" }, { "value": "level_2" }] } } }
 ```
 
-本插件的处理：
+映射规则：
 
-| 网关字段 | DSH 侧效果 |
-| --- | --- |
-| `id` | 直接作为 DSH 模型 id（保留 `raccoon:cn:` 前缀，通道一目了然） |
-| `name` / `description` / `credits` | 选择器标题与副标题 |
-| `max_allowed_size` | `resolveModel().context.contextWindow`，缺失时用配置的默认上下文 |
-| `supports_images` | `inputModalities` 含 `image`；配合 `images.mode` |
-| `reasoning_supported_efforts` | `resolveModel().reasoning.efforts`，选择器里的思考档位 |
-| `is_default` | 目录排序置顶 |
-| 裸名别名（`glm-5`） | 不重复列出；请求时能解析回默认通道 |
-
-上游没下发的字段一律省略，不编造能力。
-
-## 思考档位映射
-
-DSH 档位 → 小浣熊官方档位（`raccoon_thinking_level`）默认表：
-
-| DSH | level |
-| --- | --- |
-| `none` | `off` |
-| `minimal` | `level_1` |
-| `low` | `level_2` |
-| `medium` | `level_3` |
-| `high` | `level_4` |
-| `xhigh` / `max` | `level_5` |
-
-同时仍发标准 `reasoning_effort`，网关会按模型支持的档位集合做规范化（降级或抬底）。
-只想用其中一种时，在「高级设置 → 思考档位下发」里关掉另一个。
+- 只取 `type: "chat"`；`visible: false` 是否显示由 **高级设置 → 列出内部模型** 决定；
+- `raccoon_thinking.managed === true && supported === true` 才暴露档位；`level_1..level_5` →
+  `minimal / low / medium / high / xhigh`，`can_disable` 时额外给 `none`；
+- DSH 档位 → 官方档位按 `reasoning.effortMap` 逆映射，**只发私有字段 `raccoon_thinking_level`**
+  （官方会剥离标准 `reasoning_effort`）；
+- 上下文与输出上限取 `params.context_window` / `params.max_output_tokens`，缺失时用配置默认值。
 
 ## 流式协议
 
-- 收到 `delta.reasoning_content` → DSH `reasoning` 块；`delta.content` → `text` 块；
-  `delta.tool_calls[]` → 每个 `index` 一个 `tool-call` 块，参数分片累加成完整 JSON。
-- 类型切换时先闭合上一块，保证 `block-start / *-delta / block-end` 成对。
-- `choices: []` 且带 `usage` 的尾帧 → `usage` 块（按「不相交」口径拆 `cached_tokens`）。
-- `finish_reason` 映射：`stop → stop`、`length → max-tokens`、`tool_calls → tool-calls`。
-- 一个块都没产出 → `EMPTY_RESPONSE` 失败（可重试），不会留下空气泡。
-- 未收到 `[DONE]` 就断流 → `STREAM_CLOSED`。
+- `delta.reasoning_content` → DSH `reasoning` 块；`delta.content` → `text` 块；
+  `delta.tool_calls[]` → 每个 `index` 一个 `tool-call` 块，参数分片累加成完整 JSON；
+- 类型切换时先闭合上一块，保证 `block-start / *-delta / block-end` 成对；
+- `choices: []` 且带 `usage` 的尾帧 → `usage` 块（按不相交口径拆 `cached_tokens`）；
+- `finish_reason`：`stop → stop`、`length → max-tokens`、`tool_calls → tool-calls`；
+- 一个块都没产出 → `EMPTY_RESPONSE`；未收到 `[DONE]` 就断流 → `STREAM_CLOSED`；
+- 上游 `200 + application/json` 的业务错误包（如 `200109` 限流）按业务码抛出，不误当流结束。
 
-## 重试纪律
+## 重试与换号
 
-| 失败点 | 行为 |
+| 失败 | 行为 |
 | --- | --- |
-| 首帧之前（连接失败、401/402/429/5xx、超时） | 按 `retry.maxAttempts` 指数退避；429 优先用 `Retry-After`，没有就按配额 `60000/limit + 1000ms` |
-| 流已开始之后 | **不重试**（避免重复内容），闭合已产出的块并给 `error` 终态 |
-| 用户在 DSH 里取消 | 记 `aborted` 终态 |
-| 积分耗尽（402） | 默认不重试，直接把 `QUOTA` 抛给 harness，便于换模型 / 提示充值 |
+| 首帧前传输 / 5xx / 超时 | 按 `retry.maxAttempts` 指数退避，**沿用同一个账号** |
+| 首帧前 429 / 402 / 鉴权 | 退避重试，并**换下一个可用账号** |
+| 首帧前 401（令牌） | 强制刷新令牌一次再重试（不换号） |
+| 流已开始之后 | 不重试，闭合已产出块并给 `error` 终态 |
+| 用户取消 | `aborted` 终态 |
+
+## 账号池与凭据
+
+- 记录键：DSH `credentials` 的 `dsh-raccoon/pool`，形状 `{ kind: 'grant', payload: { accounts: [...] } }`；
+- 回落到 `~/.dsh/raccoon-accounts.json`（0600，原子写：临时文件 + rename）；
+- 每条账号记录含 `accessToken` / `refreshToken` / `expiresAt` / `device.*`（含 `trustedDeviceId`）/
+  `lastUsedAt` / `lastError` / `quota`；
+- 刷新单飞：同一账号并发刷新只打一次上游；
+- IAM 令牌（`iam_` 前缀或 JWT `iss` 以 `/iam` 结尾）不自动刷新，直接提示重新登录。
 
 ## 面板路由
 
-前缀 `/plugins/dsh-raccoon`，仅 DSH 面板自身（owner principal）可访问：
+前缀 `/plugins/dsh-raccoon`，仅 owner principal：
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/state` | 连通状态 + 模型 + 小浣熊账号与积分 + 用量 + 模型锁 |
-| POST | `/refresh` | 作废缓存并重取目录与账号 |
-| POST | `/test` | 走 `/v1/chat/completions`（非流式）真发一次请求 |
-| GET | `/providers` | 网关平台账号原样视图（只留 raccoon） |
-| POST | `/account/{id}` | `quota / models / liveness / checkin / mobile-reward / update / delete` |
-| GET | `/logs`、`/request-logs` | 网关运行日志与请求记录 |
-| GET | `/keys`、`/overview` | 网关密钥列表与概况 |
+| GET | `/state` | 账号 + 模型 + 合计 + 胶囊开关（`?quota=1` 顺带刷余额） |
+| POST | `/login/start` | 起回调服务，返回授权地址与会话 id |
+| GET | `/login/poll?sessionId=` | 查询登录进度 |
+| POST | `/login/code` | 手动提交授权码（或整段回调 URL） |
+| POST | `/login/cancel` | 取消当前登录会话 |
+| POST | `/account/{id}` | `quota / refresh / heartbeat / disable / enable / remove / mobile-grant / models` |
+| POST | `/refresh` | 清目录缓存并重取账号与余额 |
+| POST | `/test` | 用流式接口打一次最小请求自检 |
 
-任何响应都不会回显 `api_key`；日志里的密钥与 Bearer 一律脱敏。
+响应不含任何令牌；日志里令牌与 `Bearer` 一律脱敏。
 
 ## 已知边界
 
-- 图片能力取决于网关：官方接口目前拒绝多模态内容，需要网关侧补丁才生效。
-- 企业 IAM 令牌不支持自动刷新，过期后要在网关面板重新登录（本插件不代做登录）。
-- 面板里的账号操作最终仍由网关执行；若网关未启用「平台账号管理」，接口返回 501，
-  面板会把错误原样显示出来。
+- 官方首期对多模态内容返回 `unsupported_content`，图片能力需上游放开后才可用（插件已支持三档配置）。
+- 每日签到与短信登录受阿里云验证码保护，插件不自动执行。
+- 令牌临近过期时的 `refresh_token` 轮换行为上游未公开；插件按「到期前 N 分钟刷新 + 401 强制刷新」处理。
+- 直连依赖官方对普通 HTTPS 客户端的接受度；若你的网络出口被风控，可在高级设置里配代理。

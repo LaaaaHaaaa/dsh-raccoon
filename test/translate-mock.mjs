@@ -49,15 +49,17 @@ await t('系统提示词合并进首条 system', () => {
   assert.equal(body.messages[1].content, 'hi');
 });
 
-await t('developer / 工具变更消息不进气泡', () => {
+await t('developer 文本转 system，工具增删块丢弃', () => {
   const options = {
     messages: [
       { role: 'developer', content: [{ type: 'tool-addition', toolName: 'x' }] },
+      { role: 'developer', content: [{ type: 'text', text: '补一条规则' }] },
       { role: 'user', content: [{ type: 'text', text: 'q' }] },
     ],
   };
   const body = buildChatBody({ ...base(), options });
-  assert.deepEqual(body.messages.map((m) => m.role), ['user']);
+  assert.deepEqual(body.messages.map((m) => m.role), ['system', 'user']);
+  assert.equal(body.messages[0].content, '补一条规则');
 });
 
 await t('assistant 文本与 tool_calls 一起回传；tool 角色带 tool_call_id', () => {
@@ -139,35 +141,23 @@ await t('max_tokens 取 min(调用方, 模型上限)，可整体关闭', () => {
   assert.equal(buildChatBody({ ...base(), cfg: noSend, options: { messages: [], maxTokens: 256 } }).max_tokens, 256);
 });
 
-await t('思考档位：受支持才下发，且同时给 raccoon_thinking_level', () => {
+await t('思考档位只发私有字段 raccoon_thinking_level', () => {
   const on = buildChatBody({ ...base(), options: { messages: [], reasoningEffort: 'high' } });
-  assert.equal(on.reasoning_effort, 'high');
   assert.equal(on.raccoon_thinking_level, 'level_4');
+  assert.equal(on.reasoning_effort, undefined, '标准字段会被上游剥离，不应下发');
 
+  // 模型不支持该档位 → 不下发
   const unsupported = buildChatBody({ ...base(), options: { messages: [], reasoningEffort: 'max' } });
-  assert.equal(unsupported.reasoning_effort, undefined);
+  assert.equal(unsupported.raccoon_thinking_level, undefined);
 
   const disabled = buildChatBody({ ...base(), cfg: readRaccoonConfig({ reasoning: { enabled: false } }), options: { messages: [], reasoningEffort: 'high' } });
-  assert.equal(disabled.reasoning_effort, undefined);
   assert.equal(disabled.raccoon_thinking_level, undefined);
 
-  const onlyLevel = buildChatBody({
-    ...base(),
-    cfg: readRaccoonConfig({ reasoning: { emitEffort: false } }),
-    options: { messages: [], reasoningEffort: 'medium' },
-  });
-  assert.equal(onlyLevel.raccoon_thinking_level, 'level_3');
-  assert.equal(onlyLevel.reasoning_effort, undefined);
-});
+  const medium = buildChatBody({ ...base(), options: { messages: [], reasoningEffort: 'medium' } });
+  assert.equal(medium.raccoon_thinking_level, 'level_3');
 
-t('只发 reasoning_effort 时不带私有字段', () => {
-  const body = buildChatBody({
-    ...base(),
-    cfg: readRaccoonConfig({ reasoning: { emitThinkingLevel: false } }),
-    options: { messages: [], reasoningEffort: 'low' },
-  });
-  assert.equal(body.reasoning_effort, 'low');
-  assert.equal(body.raccoon_thinking_level, undefined);
+  const fallback = buildChatBody({ ...base(), cfg: readRaccoonConfig({ generation: { defaultEffort: 'low' } }), options: { messages: [] } });
+  assert.equal(fallback.raccoon_thinking_level, 'level_2');
 });
 
 await t('temperature / stop / stream_options', () => {

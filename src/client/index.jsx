@@ -1,9 +1,9 @@
 /**
- * dsh-raccoon 客户端：DSH 设置面板里的「商汤小浣熊」分区 + 输入框积分胶囊。
+ * dsh-raccoon 客户端：设置面板里的「商汤小浣熊」分区 + 输入框积分胶囊。
  *
- * 界面结构借用 dsh-qwenwork 的四标签布局（连接 / 账号与额度 / 模型 / 高级设置），
- * 组件全部走 dsh-provider-ui（与 qwenwork 同一套 UI kit），观感与交互保持一致；
- * 数据来自本插件 Host 的 /plugins/dsh-raccoon/* 路由（网关账号、积分、目录）。
+ * 界面结构沿用 dsh-qwenwork 的四标签布局（连接 / 账号与额度 / 模型 / 高级设置），
+ * 组件走 dsh-provider-ui。与 qwenwork 一样，**登录在插件里完成**：
+ * 点「开始登录」→ 打开官方授权页 → 浏览器回调到本机回环端口 → 插件换令牌并保存账号。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -22,7 +22,6 @@ import {
   QuotaProgressBar,
   Row,
   SegmentedControl,
-  SecretInput,
   Select,
   SettingsGroup,
   SettingsPage,
@@ -47,24 +46,22 @@ const PREFIX = '/plugins/dsh-raccoon';
 
 const DEFAULTS = {
   enabled: true,
-  baseUrl: 'http://127.0.0.1:7863',
-  apiKey: '',
-  targets: ['raccoon:cn'],
-  modelAllowlist: [],
-  modelBlocklist: [],
+  baseUrl: 'https://xiaohuanxiong.com',
+  login: { callbackPort: 53682, sessionTtlMinutes: 10, appName: '商汤小浣熊' },
+  accounts: { autoSelect: 'round-robin', keepAliveMinutes: 30, refreshBeforeExpiryMinutes: 30, grantDesktopPoints: true },
   generation: { contextWindow: 200000, maxOutputTokens: 32768, defaultEffort: '', temperature: null, sendMaxTokens: true },
   images: { mode: 'auto', maxImages: 4, maxPerImageBytes: 4194304, maxTotalBytes: 12582912, pixelBudget: 8294400 },
-  reasoning: { enabled: true, emitEffort: true, emitThinkingLevel: true, effortMap: {} },
-  timeouts: { headerMs: 30000, firstByteMs: 120000, idleMs: 180000, totalMs: 1200000, catalogMs: 20000 },
-  retry: { maxAttempts: 3, baseMs: 800, maxMs: 20000, retryQuota: false },
+  reasoning: { enabled: true, effortMap: {} },
+  timeouts: { headerMs: 30000, idleMs: 180000, totalMs: 1200000, catalogMs: 20000 },
+  retry: { maxAttempts: 3, baseMs: 800, maxMs: 20000 },
   pacing: { enabled: false, minIntervalMs: 0 },
   proxy: { url: '' },
-  panel: { showQuotaPill: true, quotaRefreshMinutes: 10, lowPointsThreshold: 100, showModelLocks: true },
-  catalog: { ttlMs: 300000, includeUnavailable: false },
+  panel: { showQuotaPill: true, quotaRefreshMinutes: 10, lowPointsThreshold: 100, showModelLocks: false },
+  catalog: { ttlMs: 300000, includeHidden: true, disabledModels: [] },
   debug: { logRequests: false, logStreamErrors: true },
 };
 
-/** 反代挂子路径时（如 /dsh/）也要命中插件路由：按页面 baseURI 解析。 */
+/** 反代挂子路径时（如 /dsh/）也要命中插件路由。 */
 export function resolveRequestUrl(logical, base = globalThis.document?.baseURI) {
   if (base === undefined || base === null) return logical;
   try {
@@ -88,9 +85,7 @@ async function api(path, { method = 'GET', body } = {}) {
   } catch {
     payload = { error: 'bad-json', message: text.slice(0, 200) };
   }
-  if (!response.ok) {
-    throw new Error(payload?.message ?? payload?.error ?? `HTTP ${response.status}`);
-  }
+  if (!response.ok) throw new Error(payload?.message ?? payload?.error ?? `HTTP ${response.status}`);
   return payload;
 }
 
@@ -113,16 +108,22 @@ function formatTimeAgo(ms) {
   return `${Math.floor(diff / 3600000)} 小时前`;
 }
 
+function formatDuration(seconds) {
+  if (!seconds || seconds <= 0) return '已过期';
+  if (seconds > 86400) return `${Math.floor(seconds / 86400)} 天后`;
+  if (seconds > 3600) return `${Math.floor(seconds / 3600)} 小时后`;
+  return `${Math.max(1, Math.floor(seconds / 60))} 分钟后`;
+}
+
 function accountStatus(account) {
-  if (account.disabled || account.manualDisabled) return { tone: 'idle', label: '已停用' };
-  if (account.paused) return { tone: 'warn', label: '已暂停' };
-  if (account.error) return { tone: 'error', label: '异常' };
-  if (account.coolUntil) return { tone: 'warn', label: '冷却中' };
-  if (!account.validated) return { tone: 'brand', label: '未核验' };
+  if (account.disabled) return { tone: 'idle', label: '已停用' };
+  if (account.lastError) return { tone: 'error', label: '异常' };
+  if (account.expiresInSec <= 0) return { tone: 'warn', label: '需重新登录' };
+  if (!account.hasRefreshToken) return { tone: 'warn', label: '无法自动续期' };
   return { tone: 'ok', label: '可用' };
 }
 
-/** 网关状态拉取（面板与胶囊共用同一套逻辑，各自独立请求）。 */
+/** 网关状态（面板与胶囊共用同一套逻辑）。 */
 function useGatewayState({ auto = true } = {}) {
   const [state, setState] = useState(null);
   const [error, setError] = useState('');
@@ -134,7 +135,9 @@ function useGatewayState({ auto = true } = {}) {
     inFlight.current = true;
     setLoading(true);
     try {
-      const payload = force ? await api('/refresh', { method: 'POST' }) : await api('/state');
+      const payload = force
+        ? await api('/refresh', { method: 'POST' })
+        : await api(`/state${force ? '?quota=1' : ''}`);
       setState(payload);
       setError('');
       return payload;
@@ -158,117 +161,148 @@ function useGatewayState({ auto = true } = {}) {
   return { state, error, loading, reload: load };
 }
 
-function ConnectionTab({ settings, state, error, loading, reload, testing, testResult, onTest }) {
-  const baseUrlInput = useCommittedInput({
-    value: settings.value.baseUrl ?? DEFAULTS.baseUrl,
-    trim: true,
-    onCommit: (baseUrl) => { void settings.setField('baseUrl', baseUrl); },
-  });
-  const keyInput = useCommittedInput({
-    value: settings.value.apiKey ?? '',
-    trim: true,
-    onCommit: (apiKey) => { void settings.setField('apiKey', apiKey); },
-  });
-  const proxyInput = useCommittedInput({
-    value: settings.value.proxy?.url ?? '',
-    trim: true,
-    onCommit: (url) => { void settings.update({ proxy: { url } }); },
-  });
-  const targetsInput = useCommittedInput({
-    value: (settings.value.targets ?? []).join(', '),
-    trim: true,
-    onCommit: (text) => {
-      void settings.update({ targets: text.split(/[,，\s]+/u).map((item) => item.trim()).filter(Boolean) });
-    },
-  });
+/** 登录面板：浏览器授权 + 手动贴 code 两条路。 */
+function LoginSection({ state, onLoggedIn }) {
+  const [session, setSession] = useState(null);
+  const [status, setStatus] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [manualCode, setManualCode] = useState('');
+  const [manualError, setManualError] = useState('');
+  const pollTimer = useRef(null);
 
-  const healthy = !error && state !== null && !state.panelError;
-  const summary = state === null
-    ? (loading ? '正在连接网关…' : '尚未取得网关状态')
-    : `模型 ${state.models?.length ?? 0} 个 · 小浣熊账号 ${state.accounts?.length ?? 0} 个 · ${formatTimeAgo(state.lastSyncAt)}`;
+  const stopPolling = () => {
+    if (pollTimer.current !== null) {
+      clearInterval(pollTimer.current);
+      pollTimer.current = null;
+    }
+  };
+
+  useEffect(() => stopPolling, []);
+
+  const startLogin = useCallback(async () => {
+    setBusy(true);
+    setStatus('');
+    setManualError('');
+    try {
+      const out = await api('/login/start', { method: 'POST' });
+      setSession(out);
+      setStatus('等待浏览器授权…');
+      stopPolling();
+      pollTimer.current = setInterval(async () => {
+        try {
+          const poll = await api(`/login/poll?sessionId=${encodeURIComponent(out.sessionId)}`);
+          if (poll.status === 'success') {
+            stopPolling();
+            setStatus('登录成功');
+            setSession(null);
+            await onLoggedIn?.();
+          } else if (poll.status === 'error' || poll.status === 'expired' || poll.status === 'unknown') {
+            stopPolling();
+            setStatus(`登录失败：${poll.message || poll.status}`);
+            setSession(null);
+          }
+        } catch (error) {
+          stopPolling();
+          setStatus(`登录失败：${errText(error)}`);
+        }
+      }, 2000);
+      pollTimer.current.unref?.();
+    } catch (error) {
+      setStatus(`发起登录失败：${errText(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [onLoggedIn]);
+
+  const submitManual = useCallback(async () => {
+    setManualError('');
+    setBusy(true);
+    try {
+      await api('/login/code', { method: 'POST', body: { code: manualCode } });
+      setStatus('登录成功');
+      setManualCode('');
+      await onLoggedIn?.();
+    } catch (error) {
+      setManualError(errText(error));
+    } finally {
+      setBusy(false);
+    }
+  }, [manualCode, onLoggedIn]);
+
+  const cancelLogin = useCallback(async () => {
+    if (session !== null) {
+      await api('/login/cancel', { method: 'POST', body: { sessionId: session.sessionId } }).catch(() => null);
+    }
+    stopPolling();
+    setSession(null);
+    setStatus('已取消');
+  }, [session]);
 
   return (
-    <SettingsGroup title="workbuddy2api 网关">
+    <SettingsGroup title="登录小浣熊账号">
       <SettingsRow
-        title="启用商汤小浣熊"
-        description="关闭后不再注册 provider，模型选择器里的小浣熊会消失。"
-        busy={settings.isPending('enabled')}
-        error={errText(settings.errorOf('enabled'))}
-        onRetry={() => { void settings.retry('enabled'); }}
+        title="浏览器授权登录"
+        sub
+        description="点开始登录后会打开官方授权页；登录完成后浏览器会跳回本机端口，插件自动保存账号。"
         control={(
-          <Switch
-            checked={settings.value.enabled !== false}
-            onChange={(enabled) => { void settings.setField('enabled', enabled); }}
-            aria-label="启用商汤小浣熊"
-          />
+          <Button size="sm" variant="primary" loading={busy} onClick={() => { void startLogin(); }}>
+            {state?.hasAccounts ? '添加另一个账号' : '开始登录'}
+          </Button>
         )}
       />
+
+      {session !== null ? (
+        <SettingsRow
+          title="授权地址"
+          sub
+          layout="block"
+          description={`回调：${session.redirect}（本机端口 ${session.port}，${Math.round((session.expiresAt - Date.now()) / 60000)} 分钟内有效）`}
+          control={(
+            <Stack gap="0.4rem">
+              <Text mono size="sm" wrap="anywhere">{session.authorizeUrl}</Text>
+              <Row gap="0.4rem" wrap>
+                <Button size="sm" variant="subtle" onClick={() => globalThis.open?.(session.authorizeUrl, '_blank', 'noopener')}>
+                  打开授权页
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => { void navigator.clipboard?.writeText(session.authorizeUrl).catch(() => null); }}
+                >
+                  复制链接
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => { void cancelLogin(); }}>取消</Button>
+              </Row>
+            </Stack>
+          )}
+        />
+      ) : null}
+
+      {status !== '' ? <Notice kind={status.includes('成功') ? 'ok' : status.includes('失败') ? 'error' : 'info'} title={status} /> : null}
+
       <SettingsRow
-        title="网关地址"
+        title="手动粘贴授权码"
         sub
-        description="OpenAI 兼容 /v1 与管理面板 /panel/api 同源，如 http://127.0.0.1:7863 或 https://example.com"
-        controlWidth="wide"
-        busy={settings.isPending('baseUrl')}
-        error={errText(settings.errorOf('baseUrl'))}
-        onRetry={() => { void settings.retry('baseUrl'); }}
-        control={<TextInput {...baseUrlInput.inputProps} placeholder="http://127.0.0.1:7863" spellCheck={false} />}
-      />
-      <SettingsRow
-        title="网关密钥"
-        sub
-        description="workbuddy2api 的 api_key，同时用于 /v1 与 /panel/api；网关没设密钥就留空。"
-        controlWidth="wide"
-        busy={settings.isPending('apiKey')}
-        error={errText(settings.errorOf('apiKey'))}
-        onRetry={() => { void settings.retry('apiKey'); }}
-        control={<SecretInput {...keyInput.inputProps} placeholder="留空表示网关未启用密钥" />}
-      />
-      <SettingsRow
-        title="接入通道"
-        sub
-        description="逗号分隔，默认 raccoon:cn（商汤小浣熊国内版）。"
-        controlWidth="wide"
-        busy={settings.isPending('targets')}
-        control={<TextInput {...targetsInput.inputProps} placeholder="raccoon:cn" spellCheck={false} />}
-      />
-      <SettingsRow
-        title="出站代理"
-        sub
-        description="访问网关所用的代理（http:// 或 socks5://），留空直连；需要主机装有 undici。"
-        controlWidth="wide"
-        busy={settings.isPending('proxy')}
-        control={<TextInput {...proxyInput.inputProps} placeholder="socks5://127.0.0.1:7890" spellCheck={false} />}
-      />
-      <SettingsRow
-        title="连通状态"
-        sub
-        description={error !== '' ? `网关状态读取失败：${error}` : summary}
-        note={state?.panelError ? `账号接口：${state.panelError}` : undefined}
-        noteTone="warn"
+        layout="block"
+        description="DSH 跑在服务器、浏览器在另一台机器时用这条：授权后从跳转地址里复制 code（或整段 URL）贴进来。"
         control={(
-          <Row gap="0.5rem" wrap align="center">
-            <StatusDot tone={healthy ? 'ok' : 'warn'} />
-            <Button size="sm" variant="ghost" loading={loading} onClick={() => { void reload({ force: true }); }}>
-              刷新
-            </Button>
-            <Button size="sm" variant="subtle" loading={testing} disabled={settings.value.enabled === false} onClick={onTest}>
-              发送测试请求
-            </Button>
-          </Row>
+          <Stack gap="0.4rem">
+            <Textarea
+              rows={2}
+              value={manualCode}
+              spellCheck={false}
+              placeholder="粘贴 code 或完整回调地址"
+              onChange={(event) => setManualCode(event.target.value)}
+            />
+            <Row gap="0.4rem">
+              <Button size="sm" variant="subtle" loading={busy} disabled={manualCode.trim() === ''} onClick={() => { void submitManual(); }}>
+                提交授权码
+              </Button>
+            </Row>
+            {manualError !== '' ? <Text size="sm" tone="error">{manualError}</Text> : null}
+          </Stack>
         )}
       />
-      {settings.value.baseUrl && state?.baseUrlError ? (
-        <Notice kind="warn" title="网关地址不合法，已回落到默认值。" />
-      ) : null}
-      {state?.catalogError ? <Notice kind="warn" title={`模型目录读取失败：${state.catalogError}`} /> : null}
-      {testResult ? (
-        <Notice kind={testResult.ok ? 'ok' : 'error'} title={testResult.ok
-          ? `测试通过 · ${testResult.model} · ${testResult.latencyMs}ms`
-          : `测试失败：${testResult.message}`}
-        >
-          {testResult.ok && testResult.reply ? <Text size="sm">{testResult.reply}</Text> : null}
-        </Notice>
-      ) : null}
     </SettingsGroup>
   );
 }
@@ -276,75 +310,52 @@ function ConnectionTab({ settings, state, error, loading, reload, testing, testR
 function AccountCard({ account, busy, onAction }) {
   const status = accountStatus(account);
   const balance = account.quota?.balance;
-  const used = account.quota?.used;
-  const total = account.quota?.total;
   const packages = account.quota?.packages ?? [];
-  const percent = typeof balance === 'number' && typeof total === 'number' && total > 0
-    ? Math.max(0, Math.min(100, (balance / total) * 100))
-    : null;
   return (
     <Card as="section">
       <Stack gap="0.55rem">
         <Row between wrap align="center">
           <Row gap="0.5rem" align="center" wrap>
-            <Text weight="semibold" truncate>{account.name || account.id}</Text>
+            <Text weight="semibold" truncate>{account.name || account.uid || account.id}</Text>
             <Tag tone={status.tone}>{status.label}</Tag>
-            {account.priority > 0 ? <Tag tone="brand">优先 {account.priority}</Tag> : null}
-            {(account.groups ?? []).map((group) => <Tag key={group}>{group}</Tag>)}
+            {account.orgCode ? <Tag>企业 {account.orgCode}</Tag> : null}
+            {account.iam ? <Tag tone="warn">IAM</Tag> : null}
           </Row>
-          <Text size="sm" mono truncate>{account.id}</Text>
+          <Text size="xs" mono truncate>{account.uid || account.id}</Text>
         </Row>
 
         <QuotaProgressBar
           label="可用积分"
           valueText={balance === null || balance === undefined ? '未查询' : formatPoints(balance)}
-          percent={percent}
+          percent={null}
           tone={typeof balance === 'number' && balance <= 100 ? 'warn' : 'ok'}
-          subtitle={account.quota?.error
-            ? `额度查询失败：${account.quota.error}`
-            : `单位 ${account.quota?.unit ?? 'points'}${typeof used === 'number' ? ` · 已用 ${formatPoints(used)}` : ''}`}
+          subtitle={`单位 points · 令牌${formatDuration(account.expiresInSec)}到期${account.lastError ? ` · ${account.lastError}` : ''}`}
         />
 
         {packages.length > 0 ? (
           <Grid gap="0.4rem" minColumn="7rem">
             {packages.map((item) => (
-              <KeyValueRow
-                key={`${item.name}`}
-                label={item.name}
-                value={item.unlimited ? '不限' : formatPoints(item.total)}
-              />
+              <KeyValueRow key={item.name} label={item.name} value={formatPoints(item.total)} />
             ))}
           </Grid>
         ) : null}
 
-        {account.error ? <Notice kind="error" title={account.error} /> : null}
-        {(account.blockedModels ?? []).length > 0 ? (
-          <Text size="sm" tone="muted">已屏蔽模型：{account.blockedModels.join('、')}</Text>
-        ) : null}
-
         <Row gap="0.4rem" wrap>
           <Button size="sm" variant="ghost" loading={busy === 'quota'} onClick={() => onAction(account, 'quota')}>查积分</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'liveness'} onClick={() => onAction(account, 'liveness')}>测活</Button>
+          <Button size="sm" variant="ghost" loading={busy === 'refresh'} onClick={() => onAction(account, 'refresh')}>刷新令牌</Button>
+          <Button size="sm" variant="ghost" loading={busy === 'heartbeat'} onClick={() => onAction(account, 'heartbeat')}>设备心跳</Button>
           <Button size="sm" variant="ghost" loading={busy === 'models'} onClick={() => onAction(account, 'models')}>刷新模型</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'checkin'} onClick={() => onAction(account, 'checkin')}>签到</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'mobile-reward'} onClick={() => onAction(account, 'mobile-reward')}>
-            领移动端奖励
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            loading={busy === 'update'}
-            onClick={() => onAction(account, 'update', { disabled: !(account.disabled || account.manualDisabled) })}
-          >
-            {account.disabled || account.manualDisabled ? '启用' : '停用'}
+          <Button size="sm" variant="ghost" loading={busy === 'mobile-grant'} onClick={() => onAction(account, 'mobile-grant')}>领移动端奖励</Button>
+          <Button size="sm" variant="ghost" loading={busy === 'toggle'} onClick={() => onAction(account, account.disabled ? 'enable' : 'disable')}>
+            {account.disabled ? '启用' : '停用'}
           </Button>
           <ConfirmButton
             size="sm"
             variant="danger"
             label="删除"
             confirmLabel="确认删除"
-            loading={busy === 'delete'}
-            onConfirm={() => onAction(account, 'delete')}
+            loading={busy === 'remove'}
+            onConfirm={() => onAction(account, 'remove')}
           />
         </Row>
       </Stack>
@@ -352,47 +363,34 @@ function AccountCard({ account, busy, onAction }) {
   );
 }
 
-function AccountsTab({ state, error, loading, reload, busyAction, onAction, notice }) {
+function AccountsTab({ state, error, loading, reload, busyAction, onAction, notice, onLoggedIn }) {
   const accounts = state?.accounts ?? [];
   const totals = state?.totals ?? { points: 0, accounts: 0, usable: 0 };
-  const usage = state?.usage ?? [];
-  const panelBase = (state?.baseUrl ?? DEFAULTS.baseUrl).replace(/\/+$/u, '');
   return (
     <Stack gap="0.9rem">
+      <LoginSection state={state} onLoggedIn={onLoggedIn} />
+
       <SettingsGroup title="账号池总览">
         <SettingsRow
           title="可用积分合计"
           sub
-          description={`${formatPoints(totals.points)} 分 · ${totals.usable}/${totals.accounts} 个账号可路由${totals.lowestExpiry ? ` · 最早到期 ${String(totals.lowestExpiry).slice(0, 10)}` : ''}`}
+          description={`${formatPoints(totals.points)} 分 · ${totals.usable}/${totals.accounts} 个账号可路由 · ${formatTimeAgo(state?.lastSyncAt)}${totals.expiringSoon ? ` · ${totals.expiringSoon} 个账号 24 小时内到期` : ''}`}
           control={(
             <Button size="sm" variant="subtle" loading={loading} onClick={() => { void reload({ force: true }); }}>
               重新同步
             </Button>
           )}
         />
-        <SettingsRow
-          title="去网关面板"
-          sub
-          description="登录小浣熊账号、导入凭证、代理池与签到策略都在 workbuddy2api 面板完成；本面板只做展示与快捷操作。"
-          control={(
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => globalThis.open?.(`${panelBase}/panel/`, '_blank', 'noopener')}
-            >
-              打开面板
-            </Button>
-          )}
-        />
       </SettingsGroup>
 
-      {error !== '' ? <Notice kind="error" title={`读取网关失败：${error}`} /> : null}
+      {error !== '' ? <Notice kind="error" title={`读取账号失败：${error}`} /> : null}
       {notice ? <Notice kind={notice.kind} title={notice.text} dismissible /> : null}
+      {state?.catalogError ? <Notice kind="warn" title={`模型目录读取失败：${state.catalogError}`} /> : null}
 
       {accounts.length === 0 && !loading ? (
         <EmptyState
-          title="网关里还没有商汤小浣熊账号"
-          description="在 workbuddy2api 面板的「平台账号」里登录 / 导入 raccoon:cn 账号，再回来点重新同步。"
+          title="还没有登录小浣熊账号"
+          description="点上面的「开始登录」，用微信或手机号在官方授权页登录一次，插件会自动保存账号并领桌面端登录积分。"
         />
       ) : null}
 
@@ -403,20 +401,6 @@ function AccountsTab({ state, error, loading, reload, busyAction, onAction, noti
           ))}
         </Grid>
       ) : null}
-
-      {usage.length > 0 ? (
-        <SettingsGroup title="用量（网关侧统计）">
-          <Stack gap="0.3rem">
-            {usage.slice(0, 12).map((row, index) => (
-              <KeyValueRow
-                key={`${row.account}-${row.model}-${index}`}
-                label={`${row.model || '—'} · ${row.account || '—'}`}
-                value={`请求 ${row.requests} · 失败 ${row.failed} · token ${row.promptTokens + row.completionTokens}${row.charge ? ` · ${row.charge}${row.unit ?? ''}` : ''}`}
-              />
-            ))}
-          </Stack>
-        </SettingsGroup>
-      ) : null}
     </Stack>
   );
 }
@@ -424,36 +408,32 @@ function AccountsTab({ state, error, loading, reload, busyAction, onAction, noti
 function ModelsTab({ settings, state, reload, loading }) {
   const [query, setQuery] = useState('');
   const models = state?.models ?? [];
-  const blocked = settings.value.modelBlocklist ?? [];
-  const allow = settings.value.modelAllowlist ?? [];
-  const isBlocked = (model) => blocked.includes(model.id) || blocked.includes(model.bare);
-  const enabledIds = models.filter((model) => !isBlocked(model)).map((model) => model.id);
+  const disabled = settings.value.catalog?.disabledModels ?? [];
+  const isDisabled = (model) => disabled.includes(model.id);
+  const enabledIds = models.filter((model) => !isDisabled(model)).map((model) => model.id);
+  const byId = useMemo(() => new Map(models.map((model) => [model.id, model])), [models]);
 
   const items = useMemo(() => models.map((model) => {
     const tags = [];
     if (model.supportsImages) tags.push({ label: '图片', tone: 'ok' });
-    if (model.supportsReasoning) tags.push({ label: '思考', tone: 'brand' });
+    if ((model.efforts ?? []).length > 0) tags.push({ label: '思考', tone: 'brand' });
     if (model.supportsToolCall) tags.push({ label: '工具', tone: 'default' });
-    if (model.isDefault) tags.push({ label: '默认', tone: 'warn' });
+    if (model.visible === false) tags.push({ label: '内部', tone: 'warn' });
     return {
       id: model.id,
-      name: model.name || model.bare,
-      group: model.target || 'raccoon',
+      name: model.name || model.id,
+      group: '小浣熊',
       description: model.description || undefined,
       tags,
-      meta: `${Math.round((model.contextWindow ?? 0) / 1000)}k${(model.efforts ?? []).length ? ` · ${model.efforts.length} 档` : ''}`,
+      meta: `${Math.round((model.contextWindow ?? 0) / 1000)}k${(model.efforts ?? []).length ? ` · ${model.efforts.join('/')}` : ''}`,
     };
   }), [models]);
 
-  const byId = useMemo(() => new Map(models.map((model) => [model.id, model])), [models]);
-
   const toggle = (id, enabled) => {
-    const model = byId.get(id);
-    const keys = [id, model?.bare].filter(Boolean);
-    const next = new Set(blocked);
-    if (enabled) keys.forEach((key) => next.delete(key));
-    else keys.forEach((key) => next.add(key));
-    void settings.setField('modelBlocklist', [...next]);
+    const next = new Set(disabled);
+    if (enabled) next.delete(id);
+    else next.add(id);
+    void settings.setField('catalog', { ...(settings.value.catalog ?? DEFAULTS.catalog), disabledModels: [...next] });
   };
 
   return (
@@ -462,7 +442,7 @@ function ModelsTab({ settings, state, reload, loading }) {
         <SettingsRow
           title="模型来源"
           sub
-          description={`网关 ${state?.baseUrl ?? '—'} 的 /v1/models，只保留 raccoon 通道；「停用」写入 modelBlocklist。`}
+          description="读官方 model_catalog（categories[type=chat]）；「停用」只影响 DSH 选择器，不改变上游。"
           note={state?.catalogError ? `上次刷新失败：${state.catalogError}` : undefined}
           noteTone="warn"
           control={(
@@ -474,7 +454,7 @@ function ModelsTab({ settings, state, reload, loading }) {
         <SettingsRow
           title="图片输入"
           sub
-          description="auto 跟随网关能力；官方首期拒绝图片，未打补丁的网关选「关闭」。"
+          description="auto 跟随目录能力；官方首期拒绝图片时选「关闭」，DSH 会自己把图转成占位文本。"
           busy={settings.isPending('images')}
           control={(
             <SegmentedControl
@@ -485,23 +465,31 @@ function ModelsTab({ settings, state, reload, loading }) {
             />
           )}
         />
-        {allow.length > 0 ? (
-          <Notice kind="info" title={`白名单生效中（${allow.length} 项）：只有名单内且未被停用的模型会出现在选择器里。`} />
-        ) : null}
+        <SettingsRow
+          title="列出内部模型"
+          sub
+          description="上游 visible:false 的默认 / 内部模型（如 raccoon-xxxx）也显示出来。"
+          control={(
+            <Switch
+              checked={settings.value.catalog?.includeHidden !== false}
+              onChange={(includeHidden) => {
+                void settings.setField('catalog', { ...(settings.value.catalog ?? DEFAULTS.catalog), includeHidden });
+              }}
+            />
+          )}
+        />
       </SettingsGroup>
       <ModelList
         models={items}
         enabledIds={enabledIds}
         onToggle={toggle}
         onBatchToggle={(ids, enabled) => {
-          const keys = [];
+          const next = new Set(disabled);
           for (const id of ids) {
-            const model = byId.get(id);
-            keys.push(id, model?.bare);
+            if (enabled) next.delete(id);
+            else if (byId.has(id)) next.add(id);
           }
-          const clean = keys.filter(Boolean);
-          if (enabled) void settings.setField('modelBlocklist', blocked.filter((entry) => !clean.includes(entry)));
-          else void settings.setField('modelBlocklist', [...new Set([...blocked, ...clean])]);
+          void settings.setField('catalog', { ...(settings.value.catalog ?? DEFAULTS.catalog), disabledModels: [...next] });
         }}
         search={query}
         onSearchChange={setQuery}
@@ -511,7 +499,7 @@ function ModelsTab({ settings, state, reload, loading }) {
         showEnabledFilter
         loading={loading && models.length === 0}
         refreshing={loading}
-        emptyState={<EmptyState title="没有可用模型" description="检查网关地址、密钥与通道配置，或点上方刷新目录。" />}
+        emptyState={<EmptyState title="没有可用模型" description="先登录账号，再点上方刷新目录。" />}
       />
     </Stack>
   );
@@ -558,42 +546,111 @@ function groupOf(settings, name) {
   return { ...(DEFAULTS[name] ?? {}), ...(settings.value[name] ?? {}) };
 }
 
-function AdvancedTab({ settings, state }) {
-  const [allowText, setAllowText] = useState((settings.value.modelAllowlist ?? []).join('\n'));
-  const [blockText, setBlockText] = useState((settings.value.modelBlocklist ?? []).join('\n'));
-  useEffect(() => {
-    setAllowText((settings.value.modelAllowlist ?? []).join('\n'));
-  }, [settings.value.modelAllowlist]);
-  useEffect(() => {
-    setBlockText((settings.value.modelBlocklist ?? []).join('\n'));
-  }, [settings.value.modelBlocklist]);
-
-  const commitList = (key, text) => {
-    void settings.setField(key, text.split(/[\n,，\s]+/u).map((item) => item.trim()).filter(Boolean));
-  };
-
+function AdvancedTab({ settings }) {
+  const baseUrlInput = useCommittedInput({
+    value: settings.value.baseUrl ?? DEFAULTS.baseUrl,
+    trim: true,
+    onCommit: (baseUrl) => { void settings.setField('baseUrl', baseUrl); },
+  });
+  const proxyInput = useCommittedInput({
+    value: settings.value.proxy?.url ?? '',
+    trim: true,
+    onCommit: (url) => { void settings.update({ proxy: { url } }); },
+  });
   const generation = groupOf(settings, 'generation');
-  const reasoning = groupOf(settings, 'reasoning');
   const images = groupOf(settings, 'images');
+  const reasoning = groupOf(settings, 'reasoning');
   const retry = groupOf(settings, 'retry');
   const pacing = groupOf(settings, 'pacing');
   const timeouts = groupOf(settings, 'timeouts');
   const catalog = groupOf(settings, 'catalog');
   const panel = groupOf(settings, 'panel');
   const debug = groupOf(settings, 'debug');
+  const accounts = groupOf(settings, 'accounts');
+  const login = groupOf(settings, 'login');
 
   return (
     <Stack gap="0.9rem">
+      <SettingsGroup title="账号与登录">
+        <SettingsRow
+          title="自动选号策略"
+          sub
+          description="多个账号时按哪种顺序挑号发请求。"
+          control={(
+            <Select
+              value={accounts.autoSelect ?? 'round-robin'}
+              onChange={(event) => { void settings.setField('accounts', { ...accounts, autoSelect: event.target.value }); }}
+            >
+              <option value="round-robin">轮询</option>
+              <option value="first">固定第一个</option>
+              <option value="least-used">最久未用</option>
+            </Select>
+          )}
+        />
+        <NumberRow
+          title="令牌到期前刷新（分钟）"
+          description="0 = 只在收到 401 时刷新"
+          value={accounts.refreshBeforeExpiryMinutes}
+          min={0}
+          max={10080}
+          onCommit={(refreshBeforeExpiryMinutes) => { void settings.setField('accounts', { ...accounts, refreshBeforeExpiryMinutes }); }}
+        />
+        <NumberRow
+          title="保活间隔（分钟）"
+          description="刷令牌 + 设备心跳；0 = 关闭"
+          value={accounts.keepAliveMinutes}
+          min={0}
+          max={1440}
+          onCommit={(keepAliveMinutes) => { void settings.setField('accounts', { ...accounts, keepAliveMinutes }); }}
+        />
+        <SettingsRow
+          title="登录后自动领桌面端积分"
+          sub
+          description="官方幂等接口，首次登录通常 +3000。"
+          control={(
+            <Switch
+              checked={accounts.grantDesktopPoints !== false}
+              onChange={(grantDesktopPoints) => { void settings.setField('accounts', { ...accounts, grantDesktopPoints }); }}
+            />
+          )}
+        />
+        <NumberRow
+          title="登录回调端口"
+          description="本机回环端口；被占用时自动换随机端口"
+          value={login.callbackPort}
+          min={0}
+          max={65535}
+          onCommit={(callbackPort) => { void settings.setField('login', { ...login, callbackPort }); }}
+        />
+      </SettingsGroup>
+
+      <SettingsGroup title="连接">
+        <SettingsRow
+          title="官方站点"
+          sub
+          description="默认 https://xiaohuanxiong.com，一般不用改"
+          controlWidth="wide"
+          busy={settings.isPending('baseUrl')}
+          control={<TextInput {...baseUrlInput.inputProps} spellCheck={false} />}
+        />
+        <SettingsRow
+          title="出站代理"
+          sub
+          description="http:// 或 socks5://，留空直连"
+          controlWidth="wide"
+          control={<TextInput {...proxyInput.inputProps} placeholder="socks5://127.0.0.1:7890" spellCheck={false} />}
+        />
+      </SettingsGroup>
+
       <SettingsGroup title="生成参数">
         <NumberRow
           title="默认上下文（token）"
-          description="上游未给 max_allowed_size 时使用"
+          description="上游未下发 context_window 时使用"
           value={generation.contextWindow}
           min={1000}
           max={4000000}
           step={1000}
-          busy={settings.isPending('generation')}
-          onCommit={(contextWindow) => { void settings.update({ generation: { ...generation, contextWindow } }); }}
+          onCommit={(contextWindow) => { void settings.setField('generation', { ...generation, contextWindow }); }}
         />
         <NumberRow
           title="输出上限（token）"
@@ -602,67 +659,34 @@ function AdvancedTab({ settings, state }) {
           min={0}
           max={1000000}
           step={512}
-          onCommit={(maxOutputTokens) => { void settings.update({ generation: { ...generation, maxOutputTokens } }); }}
-        />
-        <SettingsRow
-          title="下发 max_tokens"
-          sub
-          control={(
-            <Switch
-              checked={generation.sendMaxTokens !== false}
-              onChange={(sendMaxTokens) => { void settings.update({ generation: { ...generation, sendMaxTokens } }); }}
-            />
-          )}
+          onCommit={(maxOutputTokens) => { void settings.setField('generation', { ...generation, maxOutputTokens }); }}
         />
         <SettingsRow
           title="默认思考档位"
           sub
-          description="调用方没指定档位时使用；留空沿用上游默认。"
+          description="调用方没指定时用；留空沿用上游默认"
           control={(
             <Select
               value={generation.defaultEffort ?? ''}
-              onChange={(event) => { void settings.update({ generation: { ...generation, defaultEffort: event.target.value } }); }}
+              onChange={(event) => { void settings.setField('generation', { ...generation, defaultEffort: event.target.value }); }}
             >
               <option value="">沿用上游</option>
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
-              <option value="xhigh">xhigh</option>
-              <option value="max">max</option>
+              <option value="minimal">极轻</option>
+              <option value="low">轻</option>
+              <option value="medium">中</option>
+              <option value="high">高</option>
+              <option value="xhigh">超高</option>
             </Select>
           )}
         />
-      </SettingsGroup>
-
-      <SettingsGroup title="思考档位下发">
         <SettingsRow
           title="允许下发思考档位"
           sub
+          description="按模型 params.raccoon_thinking 决定，档位以 raccoon_thinking_level 下发"
           control={(
             <Switch
               checked={reasoning.enabled !== false}
-              onChange={(enabled) => { void settings.update({ reasoning: { ...reasoning, enabled } }); }}
-            />
-          )}
-        />
-        <SettingsRow
-          title="发标准 reasoning_effort"
-          sub
-          control={(
-            <Switch
-              checked={reasoning.emitEffort !== false}
-              onChange={(emitEffort) => { void settings.update({ reasoning: { ...reasoning, emitEffort } }); }}
-            />
-          )}
-        />
-        <SettingsRow
-          title="发 raccoon_thinking_level"
-          sub
-          description="网关私有字段，可精确对齐官方 off / level_1…level_5。"
-          control={(
-            <Switch
-              checked={reasoning.emitThinkingLevel !== false}
-              onChange={(emitThinkingLevel) => { void settings.update({ reasoning: { ...reasoning, emitThinkingLevel } }); }}
+              onChange={(enabled) => { void settings.setField('reasoning', { ...reasoning, enabled }); }}
             />
           )}
         />
@@ -674,7 +698,7 @@ function AdvancedTab({ settings, state }) {
           value={images.maxImages}
           min={0}
           max={32}
-          onCommit={(maxImages) => { void settings.update({ images: { ...images, maxImages } }); }}
+          onCommit={(maxImages) => { void settings.setField('images', { ...images, maxImages }); }}
         />
         <NumberRow
           title="单张字节上限"
@@ -682,7 +706,7 @@ function AdvancedTab({ settings, state }) {
           min={1024}
           max={67108864}
           step={1024}
-          onCommit={(maxPerImageBytes) => { void settings.update({ images: { ...images, maxPerImageBytes } }); }}
+          onCommit={(maxPerImageBytes) => { void settings.setField('images', { ...images, maxPerImageBytes }); }}
         />
         <NumberRow
           title="单次请求总字节"
@@ -690,7 +714,7 @@ function AdvancedTab({ settings, state }) {
           min={1024}
           max={268435456}
           step={1024}
-          onCommit={(maxTotalBytes) => { void settings.update({ images: { ...images, maxTotalBytes } }); }}
+          onCommit={(maxTotalBytes) => { void settings.setField('images', { ...images, maxTotalBytes }); }}
         />
       </SettingsGroup>
 
@@ -700,7 +724,7 @@ function AdvancedTab({ settings, state }) {
           value={retry.maxAttempts}
           min={0}
           max={8}
-          onCommit={(maxAttempts) => { void settings.update({ retry: { ...retry, maxAttempts } }); }}
+          onCommit={(maxAttempts) => { void settings.setField('retry', { ...retry, maxAttempts }); }}
         />
         <NumberRow
           title="退避基数（毫秒）"
@@ -708,28 +732,16 @@ function AdvancedTab({ settings, state }) {
           min={0}
           max={60000}
           step={100}
-          onCommit={(baseMs) => { void settings.update({ retry: { ...retry, baseMs } }); }}
+          onCommit={(baseMs) => { void settings.setField('retry', { ...retry, baseMs }); }}
         />
         <NumberRow
           title="请求最小间隔（毫秒）"
-          description="0 = 关闭；仅在网关上游按模型限流时开启"
+          description="0 = 关闭"
           value={pacing.minIntervalMs}
           min={0}
           max={600000}
           step={500}
-          onCommit={(minIntervalMs) => {
-            void settings.update({ pacing: { ...pacing, minIntervalMs, enabled: minIntervalMs > 0 } });
-          }}
-        />
-        <SettingsRow
-          title="积分耗尽也重试"
-          sub
-          control={(
-            <Switch
-              checked={retry.retryQuota === true}
-              onChange={(retryQuota) => { void settings.update({ retry: { ...retry, retryQuota } }); }}
-            />
-          )}
+          onCommit={(minIntervalMs) => { void settings.setField('pacing', { ...pacing, minIntervalMs, enabled: minIntervalMs > 0 }); }}
         />
       </SettingsGroup>
 
@@ -740,7 +752,7 @@ function AdvancedTab({ settings, state }) {
           min={1000}
           max={600000}
           step={500}
-          onCommit={(headerMs) => { void settings.update({ timeouts: { ...timeouts, headerMs } }); }}
+          onCommit={(headerMs) => { void settings.setField('timeouts', { ...timeouts, headerMs }); }}
         />
         <NumberRow
           title="流空闲（毫秒）"
@@ -748,7 +760,7 @@ function AdvancedTab({ settings, state }) {
           min={1000}
           max={1800000}
           step={1000}
-          onCommit={(idleMs) => { void settings.update({ timeouts: { ...timeouts, idleMs } }); }}
+          onCommit={(idleMs) => { void settings.setField('timeouts', { ...timeouts, idleMs }); }}
         />
         <NumberRow
           title="单次请求总时长（毫秒）"
@@ -756,7 +768,7 @@ function AdvancedTab({ settings, state }) {
           min={1000}
           max={7200000}
           step={1000}
-          onCommit={(totalMs) => { void settings.update({ timeouts: { ...timeouts, totalMs } }); }}
+          onCommit={(totalMs) => { void settings.setField('timeouts', { ...timeouts, totalMs }); }}
         />
         <NumberRow
           title="目录缓存（毫秒）"
@@ -764,53 +776,7 @@ function AdvancedTab({ settings, state }) {
           min={0}
           max={86400000}
           step={10000}
-          onCommit={(ttlMs) => { void settings.update({ catalog: { ...catalog, ttlMs } }); }}
-        />
-        <SettingsRow
-          title="列出不可用模型"
-          sub
-          description="把被网关锁掉 / 无账号服务的模型也显示出来（请求时由网关给权威错误）。"
-          control={(
-            <Switch
-              checked={catalog.includeUnavailable === true}
-              onChange={(includeUnavailable) => { void settings.update({ catalog: { ...catalog, includeUnavailable } }); }}
-            />
-          )}
-        />
-      </SettingsGroup>
-
-      <SettingsGroup title="模型过滤">
-        <SettingsRow
-          title="白名单（每行一个）"
-          sub
-          description="留空表示网关目录里全部 raccoon 模型。"
-          controlWidth="wide"
-          layout="block"
-          control={(
-            <Textarea
-              rows={3}
-              value={allowText}
-              spellCheck={false}
-              onChange={(event) => setAllowText(event.target.value)}
-              onBlur={() => commitList('modelAllowlist', allowText)}
-            />
-          )}
-        />
-        <SettingsRow
-          title="黑名单（每行一个）"
-          sub
-          description="优先级高于白名单；模型页的「停用」也写这里。"
-          controlWidth="wide"
-          layout="block"
-          control={(
-            <Textarea
-              rows={3}
-              value={blockText}
-              spellCheck={false}
-              onChange={(event) => setBlockText(event.target.value)}
-              onBlur={() => commitList('modelBlocklist', blockText)}
-            />
-          )}
+          onCommit={(ttlMs) => { void settings.setField('catalog', { ...catalog, ttlMs }); }}
         />
       </SettingsGroup>
 
@@ -818,11 +784,11 @@ function AdvancedTab({ settings, state }) {
         <SettingsRow
           title="输入框积分胶囊"
           sub
-          busy={settings.isPending('panel')}
+          description="只在选中 小浣熊 模型的会话里显示"
           control={(
             <Switch
               checked={panel.showQuotaPill !== false}
-              onChange={(showQuotaPill) => { void settings.update({ panel: { ...panel, showQuotaPill } }); }}
+              onChange={(showQuotaPill) => { void settings.setField('panel', { ...panel, showQuotaPill }); }}
             />
           )}
         />
@@ -831,7 +797,7 @@ function AdvancedTab({ settings, state }) {
           value={panel.quotaRefreshMinutes}
           min={0}
           max={1440}
-          onCommit={(quotaRefreshMinutes) => { void settings.update({ panel: { ...panel, quotaRefreshMinutes } }); }}
+          onCommit={(quotaRefreshMinutes) => { void settings.setField('panel', { ...panel, quotaRefreshMinutes }); }}
         />
         <NumberRow
           title="低积分提醒阈值"
@@ -839,24 +805,19 @@ function AdvancedTab({ settings, state }) {
           min={0}
           max={1000000}
           step={10}
-          onCommit={(lowPointsThreshold) => { void settings.update({ panel: { ...panel, lowPointsThreshold } }); }}
+          onCommit={(lowPointsThreshold) => { void settings.setField('panel', { ...panel, lowPointsThreshold }); }}
         />
         <SettingsRow
           title="打印每次请求日志"
           sub
-          description="写到 DSH 主机日志，排查网关问题用。"
           control={(
             <Switch
               checked={debug.logRequests === true}
-              onChange={(logRequests) => { void settings.update({ debug: { ...debug, logRequests } }); }}
+              onChange={(logRequests) => { void settings.setField('debug', { ...debug, logRequests }); }}
             />
           )}
         />
       </SettingsGroup>
-
-      {state?.modelLocks ? (
-        <Notice kind="info" title="网关侧存在模型级限流锁：部分模型会短暂不出现在目录里，属正常现象。" />
-      ) : null}
     </Stack>
   );
 }
@@ -872,35 +833,20 @@ function RaccoonSettingsPage(props) {
   });
 
   const { state, error, loading, reload } = useGatewayState();
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState(null);
   const [busyAction, setBusyAction] = useState('');
   const [notice, setNotice] = useState(null);
-  const [tab, setTab] = useState('connection');
+  const [tab, setTab] = useState('accounts');
 
-  const onTest = useCallback(async () => {
-    setTesting(true);
-    setTestResult(null);
-    try {
-      setTestResult({ ok: true, ...(await api('/test', { method: 'POST', body: {} })) });
-    } catch (e) {
-      setTestResult({ ok: false, message: errText(e) });
-    } finally {
-      setTesting(false);
-    }
-  }, []);
-
-  const onAction = useCallback(async (account, action, patch) => {
-    setBusyAction(action);
+  const onAction = useCallback(async (account, action) => {
+    setBusyAction(action === 'enable' || action === 'disable' ? 'toggle' : action);
     setNotice(null);
     try {
-      await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action, patch } });
-      setNotice({
-        kind: 'ok',
-        text: action === 'delete'
-          ? `已删除账号 ${account.name || account.id}`
-          : `${action === 'quota' ? '查积分' : action === 'liveness' ? '测活' : action === 'checkin' ? '签到' : action === 'models' ? '模型刷新' : action === 'mobile-reward' ? '领取移动端奖励' : '账号更新'}完成`,
-      });
+      await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action } });
+      const label = {
+        quota: '查积分', refresh: '刷新令牌', heartbeat: '设备心跳', models: '刷新模型',
+        'mobile-grant': '领移动端奖励', enable: '启用', disable: '停用', remove: '删除',
+      }[action] ?? action;
+      setNotice({ kind: 'ok', text: `${account.name || account.uid} ${label}完成` });
       await reload({ force: true });
     } catch (e) {
       setNotice({ kind: 'error', text: `操作失败：${errText(e)}` });
@@ -909,29 +855,18 @@ function RaccoonSettingsPage(props) {
     }
   }, [reload]);
 
+  const onLoggedIn = useCallback(async () => {
+    setNotice({ kind: 'ok', text: '账号已保存' });
+    await reload({ force: true });
+  }, [reload]);
+
   return (
-    <SettingsPage title="商汤小浣熊" description="经 workbuddy2api 网关反代的模型提供方" readOnly={readOnly}>
+    <SettingsPage title="商汤小浣熊" description="直连小浣熊官方接口，登录与账号都在插件里" readOnly={readOnly}>
       <SettingsTabs
         value={tab}
         onChange={setTab}
         ariaLabel="商汤小浣熊设置"
         tabs={[
-          {
-            id: 'connection',
-            label: '连接',
-            content: (
-              <ConnectionTab
-                settings={settings}
-                state={state}
-                error={error}
-                loading={loading}
-                reload={reload}
-                testing={testing}
-                testResult={testResult}
-                onTest={onTest}
-              />
-            ),
-          },
           {
             id: 'accounts',
             label: state?.accounts?.length ? `账号与额度 (${state.accounts.length})` : '账号与额度',
@@ -944,6 +879,7 @@ function RaccoonSettingsPage(props) {
                 busyAction={busyAction}
                 onAction={onAction}
                 notice={notice}
+                onLoggedIn={onLoggedIn}
               />
             ),
           },
@@ -952,24 +888,24 @@ function RaccoonSettingsPage(props) {
             label: state?.models?.length ? `模型 (${state.models.length})` : '模型',
             content: <ModelsTab settings={settings} state={state} reload={reload} loading={loading} />,
           },
-          { id: 'advanced', label: '高级设置', content: <AdvancedTab settings={settings} state={state} /> },
+          { id: 'advanced', label: '高级设置', content: <AdvancedTab settings={settings} /> },
         ]}
       />
     </SettingsPage>
   );
 }
 
-/** 纯展示层：不调任何 hook，门控决定要不要挂它。 */
+/** 纯展示层：不调 hook，门控决定要不要挂它。 */
 function RaccoonQuotaView({ state, loading, model, onRefresh }) {
   const accounts = state?.accounts ?? [];
   const totals = state?.totals ?? { points: 0, accounts: 0, usable: 0 };
   const average = accounts.length > 0 ? totals.points / accounts.length : 0;
   const lowBelow = typeof state?.lowPointsThreshold === 'number' ? state.lowPointsThreshold : 100;
-  const currentModel = (state?.models ?? []).find((entry) => entry.id === model || entry.bare === model);
+  const currentModel = (state?.models ?? []).find((entry) => entry.id === model);
   return (
     <ComposerQuotaPill
       label={state ? `${formatPoints(totals.points)} 分` : '小浣熊'}
-      title={currentModel ? `商汤小浣熊 · ${currentModel.name || currentModel.bare}` : '商汤小浣熊积分'}
+      title={currentModel ? `商汤小浣熊 · ${currentModel.name}` : '商汤小浣熊积分'}
       percent={null}
       miniBars={[]}
       tone={accounts.length === 0 ? 'idle' : (average < lowBelow ? 'warn' : 'ok')}
@@ -985,10 +921,10 @@ function RaccoonQuotaView({ state, loading, model, onRefresh }) {
         subtitle={`${totals.usable ?? 0}/${totals.accounts ?? 0} 个账号可路由 · ${formatTimeAgo(state?.lastSyncAt)}`}
       />
       <PopoverDivider />
-      {accounts.length === 0 ? <Text size="sm">网关里还没有小浣熊账号，去 workbuddy2api 面板导入。</Text> : null}
+      {accounts.length === 0 ? <Text size="sm">还没有登录小浣熊账号，去 设置 → 商汤小浣熊 登录。</Text> : null}
       {accounts.slice(0, 8).map((account) => (
         <PopoverItem key={account.id} description={accountStatus(account).label}>
-          {account.name || account.id}：{formatPoints(account.quota?.balance)}
+          {account.name || account.uid}：{formatPoints(account.quota?.balance)}
         </PopoverItem>
       ))}
     </ComposerQuotaPill>
@@ -996,16 +932,8 @@ function RaccoonQuotaView({ state, loading, model, onRefresh }) {
 }
 
 /**
- * 输入框积分胶囊的门控。
- *
- * 只有当前会话选的模型属于本插件（provider `raccoon`）才渲染。
- * `conversation.input.right` 是 per-session 的列表位，按 provider 归属，
- * 天然同一时刻只有一个连接器的积分相关；无条件挂会让胶囊出现在
- * DeepSeek / 千问 / WorkBuddy 的会话里，还白跑一轮 /state 轮询。
- *
- * 读数来自宿主的 `modelSelection` 投影——模型选择器写它、下一次请求就用它，
- * 所以胶囊不会和实际生效的模型不一致；`next` 优先于 `lastUsed`：
- * 刚切换还没发消息时，输入框显示的也应该是新选的那个。
+ * 积分胶囊门控：只有当前会话选的模型属于本插件（provider `raccoon`）才渲染。
+ * 读宿主 `modelSelection` 投影（next 优先 lastUsed），非小浣熊会话不挂组件、不发请求。
  */
 const NO_PROJECTION = () => null;
 
@@ -1013,8 +941,9 @@ function RaccoonQuotaGate(props) {
   const useProjection = typeof props.useProjection === 'function' ? props.useProjection : NO_PROJECTION;
   const selection = useProjection('modelSelection');
   const current = selection?.next ?? selection?.lastUsed ?? null;
-  const { state, loading, reload } = useGatewayState({ auto: current?.provider === 'raccoon' });
-  if (current?.provider !== 'raccoon') return null;
+  const isRaccoon = current?.provider === 'raccoon';
+  const { state, loading, reload } = useGatewayState({ auto: isRaccoon });
+  if (!isRaccoon) return null;
   if (state && state.quotaPill === false) return null;
   return (
     <RaccoonQuotaView
@@ -1025,7 +954,6 @@ function RaccoonQuotaGate(props) {
     />
   );
 }
-
 
 export const name = PKG;
 export const inject = ['slots', 'locale'];
@@ -1041,7 +969,7 @@ export function apply(ctx) {
         label: () => '商汤小浣熊',
         bundleKey: PKG,
         rowKey: `${PKG}#main`,
-        summary: () => 'workbuddy2api 反代',
+        summary: () => '插件内登录 · 直连官方',
       },
       RaccoonSettingsPage,
     ));

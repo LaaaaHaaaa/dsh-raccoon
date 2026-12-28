@@ -1,0 +1,160 @@
+// 目录：官方 model_catalog 投影、思考档位、内部模型、停用列表、401 刷新重试。
+import './_peer-resolve.mjs';
+import assert from 'node:assert/strict';
+
+const { readRaccoonConfig } = await import('../src/config.js');
+const { createCatalog, normalizeModel, resolveEfforts } = await import('../src/catalog.js');
+const { UpstreamError } = await import('../src/http.js');
+const { makeUpstream, makePool, makeAccount } = await import('./_env.mjs');
+
+const fail = [];
+const t = async (name, fn) => {
+  try {
+    await fn();
+    console.log(`  ✓ ${name}`);
+  } catch (error) {
+    fail.push(`${name}: ${error.message}`);
+    console.error(`  ✗ ${name}: ${error.message}`);
+  }
+};
+
+const CATALOG = {
+  code: 0,
+  data: {
+    categories: [
+      {
+        type: 'chat',
+        models: [
+          {
+            model_name: 'glm-5',
+            description: 'GLM-5 通用',
+            description_zh: 'GLM-5 通用',
+            visible: true,
+            params: {
+              context_window: 200000,
+              max_output_tokens: 32768,
+              raccoon_thinking: {
+                managed: true,
+                supported: true,
+                can_disable: true,
+                display_levels: [{ value: 'level_1' }, { value: 'level_2' }, { value: 'level_3' }, { value: 'level_4' }, { value: 'level_5' }],
+              },
+            },
+          },
+          { model_name: 'vl-2', description: '视觉模型', visible: true, params: { supports_images: true, context_window: 131072 } },
+          { model_name: 'raccoon-090dd3', description: '默认模型', visible: false, params: { raccoon_thinking: { managed: false, supported: true } } },
+        ],
+      },
+      { type: 'embedding', models: [{ model_name: 'text-embedding-3' }] },
+    ],
+  },
+};
+
+function build({ config = {}, jsonHandler } = {}) {
+  const cfg = readRaccoonConfig(config);
+  const upstream = makeUpstream({ jsonHandler: jsonHandler ?? (() => CATALOG) });
+  const pool = makePool([makeAccount()]);
+  const catalog = createCatalog({ upstream, pool, getConfig: () => cfg, logger: null });
+  return { cfg, upstream, pool, catalog };
+}
+
+await t('只取 chat 类并把 visible:false 也列出来', async () => {
+  const { catalog } = build();
+  const entries = await catalog.list();
+  assert.deepEqual(entries.map((e) => e.id), ['glm-5', 'vl-2', 'raccoon-090dd3']);
+  assert.ok(!entries.some((e) => e.id === 'text-embedding-3'));
+});
+
+await t('includeHidden=false 时过滤内部模型', async () => {
+  const { catalog } = build({ config: { catalog: { includeHidden: false } } });
+  const entries = await catalog.list();
+  assert.deepEqual(entries.map((e) => e.id), ['glm-5', 'vl-2']);
+});
+
+await t('disabledModels 不暴露给选择器', async () => {
+  const { catalog } = build({ config: { catalog: { disabledModels: ['vl-2'] } } });
+  const entries = await catalog.list();
+  assert.deepEqual(entries.map((e) => e.id), ['glm-5', 'raccoon-090dd3']);
+  const models = entries.map((entry) => catalog.toModelInfo(entry));
+  assert.ok(!models.some((m) => m.id === 'vl-2'));
+});
+
+await t('思考档位按 raccoon_thinking 归一（含 can_disable）', async () => {
+  const cfg = readRaccoonConfig({});
+  const glm = normalizeModel(CATALOG.data.categories[0].models[0], cfg);
+  assert.deepEqual(glm.efforts, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+  const internal = normalizeModel(CATALOG.data.categories[0].models[2], cfg);
+  assert.deepEqual(internal.efforts, [], 'managed=false 不暴露档位');
+});
+
+await t('能力与上下文来自目录', async () => {
+  const { catalog } = build();
+  const entries = await catalog.list();
+  const vl = entries.find((e) => e.id === 'vl-2');
+  assert.deepEqual(vl.inputModalities, ['text', 'image']);
+  assert.equal(vl.contextWindow, 131072);
+  const resolved = catalog.toResolvedModel(entries.find((e) => e.id === 'glm-5'), readRaccoonConfig({}));
+  assert.equal(resolved.context.contextWindow, 200000);
+  assert.equal(resolved.defaultMaxTokens, 32768);
+  assert.equal(resolved.reasoning.efforts.length, 6);
+});
+
+await t('images.mode=off 时对 DSH 声明 text-only', async () => {
+  const { catalog } = build({ config: { images: { mode: 'off' } } });
+  const entries = await catalog.list();
+  const models = entries.map((entry) => catalog.toModelInfo(entry));
+  const vl = models.find((m) => m.id === 'vl-2');
+  assert.deepEqual(vl.inputModalities, ['text']);
+  const resolved = catalog.toResolvedModel(entries.find((e) => e.id === 'vl-2'), readRaccoonConfig({ images: { mode: 'off' } }));
+  assert.deepEqual(resolved.inputModalities, ['text']);
+});
+
+await t('令牌失效时强制刷新一次再重试', async () => {
+  let calls = 0;
+  const { catalog, pool } = build({
+    jsonHandler: () => {
+      calls += 1;
+      if (calls === 1) throw new UpstreamError('authorization_verify_error', { code: 'ACCOUNT_TOKEN_INVALID', status: 401 });
+      return CATALOG;
+    },
+  });
+  const entries = await catalog.list({ force: true });
+  assert.equal(entries.length, 3);
+  assert.equal(pool.calls.refresh.length, 1);
+  assert.equal(pool.calls.refresh[0].force, true);
+});
+
+await t('目录失败时保留上一次结果并记录错误', async () => {
+  let ok = true;
+  const { catalog } = build({
+    jsonHandler: () => {
+      if (ok) return CATALOG;
+      throw new UpstreamError('boom', { code: 'SERVER', status: 500 });
+    },
+  });
+  await catalog.list({ force: true });
+  ok = false;
+  const entries = await catalog.list({ force: true });
+  assert.equal(entries.length, 3, '失败不丢上次结果');
+  assert.match(catalog.error().message, /boom/u);
+});
+
+await t('resolve 支持 id 与展示名', async () => {
+  const { catalog } = build();
+  assert.equal((await catalog.resolve('glm-5')).id, 'glm-5');
+  assert.equal((await catalog.resolve('视觉模型')).id, 'vl-2');
+  assert.equal(await catalog.resolve('nope'), null);
+});
+
+await t('resolveEfforts 在 managed/supported 缺失时不给档位', () => {
+  const cfg = readRaccoonConfig({});
+  assert.deepEqual(resolveEfforts({}, cfg).efforts, []);
+  assert.deepEqual(resolveEfforts({ raccoon_thinking: { supported: true } }, cfg).efforts, []);
+  assert.deepEqual(resolveEfforts({ raccoon_thinking: { managed: true, supported: true, display_levels: [] } }, cfg).efforts, []);
+});
+
+if (fail.length > 0) {
+  console.error(`catalog-mock: ${fail.length} 项失败`);
+  process.exit(1);
+}
+console.log('catalog-mock: 全部通过');

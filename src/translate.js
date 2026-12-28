@@ -81,7 +81,13 @@ export function buildChatBody({ model, options, cfg, entry, imageUrls, systemTex
 
   for (const message of options.messages ?? []) {
     const role = message?.role;
-    if (role === 'system' || role === 'developer') continue;
+    if (role === 'system') continue;
+    if (role === 'developer') {
+      // 官方把 developer 当 system；但工具增删块不是给模型看的正文，丢掉。
+      const text = blocksText(message.content);
+      if (text.trim() !== '') messages.push({ role: 'system', content: text.trim() });
+      continue;
+    }
     if (role === 'tool') {
       const callId = message.toolCallId ?? message.source?.callId ?? '';
       const text = blocksText(message.content);
@@ -165,13 +171,9 @@ export function buildChatBody({ model, options, cfg, entry, imageUrls, systemTex
     if (effort !== '') {
       const supported = Array.isArray(entry?.efforts) && entry.efforts.length > 0 ? entry.efforts : null;
       const usable = supported === null || supported.includes(effort);
-      if (usable) {
-        if (cfg.reasoning.emitEffort) body.reasoning_effort = isOffEffort(effort) ? 'none' : effort;
-        const mapped = cfg.reasoning.effortMap[effort];
-        if (cfg.reasoning.emitThinkingLevel && typeof mapped === 'string' && mapped !== '') {
-          body.raccoon_thinking_level = mapped;
-        }
-      }
+      const mapped = usable ? cfg.reasoning.effortMap[effort] : undefined;
+      // 官方只认私有字段 raccoon_thinking_level；标准 reasoning_effort 会被上游剥离。
+      if (typeof mapped === 'string' && mapped !== '') body.raccoon_thinking_level = mapped;
     }
   }
 

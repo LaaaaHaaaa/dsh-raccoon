@@ -1,0 +1,295 @@
+/**
+ * 插件内登录：浏览器 loopback 授权。
+ *
+ * 流程（对齐官方桌面端）：
+ *   1. 插件在 127.0.0.1:<port> 起一个一次性回调服务，生成带 state 的授权页地址；
+ *   2. 用户在浏览器打开该地址并登录，官方登录完成后 302 回
+ *      `http://127.0.0.1:<port>/auth/callback?code=...&state=...`；
+ *   3. 插件用 code 调 `POST /api/web/auth/v1/login_with_authorization_code` 换双令牌；
+ *   4. 用令牌取用户信息（拿 uid / 昵称 / 组织 / 可信设备）、绑定设备、领桌面端登录积分；
+ *   5. 凭据写进账号池（DSH credentials 或本机文件）。
+ *
+ * 也支持「手动粘贴授权码」，用于 DSH 跑在服务器、浏览器不在同一台机器的情况。
+ */
+
+import crypto from 'node:crypto';
+import http from 'node:http';
+import {
+  ENDPOINTS,
+  buildAuthorizeUrl,
+  desktopHeaders,
+  isIamToken,
+  normalizeDeviceProfile,
+  parseUserInfo,
+  tokenExpiry,
+} from './upstream.js';
+import { UPSTREAM_CODE, UpstreamError, redact } from './http.js';
+
+const CALLBACK_PATH = '/auth/callback';
+
+const SUCCESS_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>商汤小浣熊 · 授权完成</title>
+<style>body{font:14px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;margin:0;height:100vh;display:grid;place-items:center;background:#0f1115;color:#e8eaed}
+.card{max-width:420px;padding:32px 36px;border:1px solid #2a2f3a;border-radius:14px;background:#161a21;text-align:center}
+h1{font-size:17px;margin:0 0 10px}p{margin:0;color:#9aa3b2}</style></head>
+<body><div class="card"><h1>已收到授权，可以关闭此页面</h1><p>回到 DeepSeek Harness 的「设置 → 商汤小浣熊」查看登录结果。</p></div></body></html>`;
+
+const FAIL_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>授权失败</title>
+<style>body{font:14px/1.7 -apple-system,sans-serif;margin:0;height:100vh;display:grid;place-items:center;background:#0f1115;color:#e8eaed}
+.card{max-width:420px;padding:32px 36px;border:1px solid #3a2a2a;border-radius:14px;background:#1c1618;text-align:center}</style></head>
+<body><div class="card"><h1>授权未完成</h1><p>__REASON__</p></div></body></html>`;
+
+/**
+ * 创建登录管理器。
+ * @param deps.upstream
+ * @param deps.pool 账号池
+ * @param deps.getConfig
+ * @param deps.logger
+ */
+export function createLoginManager({ upstream, pool, getConfig, logger }) {
+  /** sessionId → 会话 */
+  const sessions = new Map();
+
+  function gc() {
+    const now = Date.now();
+    for (const [id, session] of sessions) {
+      if (session.expiresAt <= now && session.status === 'pending') {
+        session.status = 'expired';
+        session.message = '登录会话已过期，请重新发起';
+        closeServer(session);
+      }
+      if (session.expiresAt + 10 * 60_000 <= now) sessions.delete(id);
+    }
+  }
+
+  function closeServer(session) {
+    const server = session.server;
+    session.server = null;
+    if (server !== null) {
+      try {
+        server.close();
+      } catch {
+        /* 已关闭 */
+      }
+    }
+  }
+
+  /** 起本地回调服务；端口被占用就换随机端口。 */
+  function listen(port) {
+    return new Promise((resolve, reject) => {
+      const server = http.createServer();
+      const onError = (error) => {
+        server.removeListener('error', onError);
+        if (error?.code === 'EADDRINUSE' && port !== 0) {
+          listen(0).then(resolve, reject);
+          return;
+        }
+        reject(error);
+      };
+      server.once('error', onError);
+      server.listen(port, '127.0.0.1', () => {
+        server.removeListener('error', onError);
+        resolve(server);
+      });
+    });
+  }
+
+  /** 发起登录：返回面板要展示的授权地址与会话 id。 */
+  async function start() {
+    gc();
+    const cfg = getConfig();
+    const sessionId = crypto.randomUUID();
+    const state = crypto.randomBytes(16).toString('hex');
+    const server = await listen(cfg.login.callbackPort);
+    const port = server.address().port;
+    const redirect = `http://127.0.0.1:${port}${CALLBACK_PATH}`;
+    const session = {
+      id: sessionId,
+      state,
+      port,
+      redirect,
+      authorizeUrl: buildAuthorizeUrl({ baseUrl: cfg.baseUrl, redirect, state, appName: cfg.login.appName }),
+      createdAt: Date.now(),
+      expiresAt: Date.now() + Math.max(1, cfg.login.sessionTtlMinutes) * 60_000,
+      status: 'pending',
+      message: '',
+      account: null,
+      server,
+    };
+    sessions.set(sessionId, session);
+
+    server.on('request', (req, res) => {
+      const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+      if (url.pathname !== CALLBACK_PATH) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('not found');
+        return;
+      }
+      const repliedState = url.searchParams.get('state') ?? '';
+      const code = url.searchParams.get('code') ?? '';
+      if (repliedState !== session.state) {
+        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(FAIL_HTML.replace('__REASON__', 'state 校验失败，可能是伪造的回调，请重新发起登录。'));
+        return;
+      }
+      if (code === '') {
+        const error = url.searchParams.get('error') ?? url.searchParams.get('error_description') ?? '授权页没有返回 code';
+        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(FAIL_HTML.replace('__REASON__', escapeHtml(error)));
+        session.status = 'error';
+        session.message = error;
+        closeServer(session);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(SUCCESS_HTML);
+      closeServer(session);
+      void completeWithCode(session, code);
+    });
+
+    logger?.info?.(`dsh-raccoon: 已启动登录回调 127.0.0.1:${port}`);
+    return {
+      sessionId,
+      authorizeUrl: session.authorizeUrl,
+      redirect,
+      port,
+      expiresAt: session.expiresAt,
+    };
+  }
+
+  /** 用授权码完成登录（回调与手动粘贴共用）。 */
+  async function completeWithCode(session, code) {
+    session.status = 'exchanging';
+    session.message = '';
+    const cfg = getConfig();
+    try {
+      const payload = await upstream.json(ENDPOINTS.loginWithCode, {
+        method: 'POST',
+        headers: desktopHeaders({ json: true }),
+        body: { authorization_code: code },
+        timeoutMs: cfg.timeouts.catalogMs,
+      });
+      const data = payload?.data !== null && typeof payload?.data === 'object' ? payload.data : {};
+      const accessToken = String(data.access_token || data.accessToken || '').trim();
+      if (accessToken === '') {
+        throw new UpstreamError('授权响应缺少 access_token', { code: UPSTREAM_CODE.INVALID_RESPONSE });
+      }
+      const refreshToken = String(data.refresh_token || data.refreshToken || '').trim();
+      const expiresAt = tokenExpiry(accessToken) || Math.floor(Date.now() / 1000) + 3_600;
+
+      const infoPayload = await upstream.json(ENDPOINTS.userInfo, {
+        headers: desktopHeaders({ token: accessToken }),
+        timeoutMs: cfg.timeouts.catalogMs,
+        secrets: [accessToken],
+      });
+      const info = parseUserInfo(infoPayload?.data);
+      if (info.uid === '') {
+        throw new UpstreamError('用户信息缺少账号 id', { code: UPSTREAM_CODE.INVALID_RESPONSE });
+      }
+
+      const account = await pool.upsert({
+        id: info.uid,
+        uid: info.uid,
+        name: info.name || `小浣熊 ${info.uid.slice(-6)}`,
+        orgCode: info.orgCode,
+        avatar: info.avatar,
+        accessToken,
+        refreshToken,
+        expiresAt,
+        device: normalizeDeviceProfile({ trustedDeviceId: info.trustedDeviceId }),
+        createdAt: Math.floor(Date.now() / 1000),
+        lastRefreshAt: Math.floor(Date.now() / 1000),
+        lastError: '',
+        grantedDesktop: false,
+        iam: isIamToken(accessToken),
+      });
+
+      // 绑定可信设备 + 领桌面登录积分：都失败也不阻断登录。
+      if (!isIamToken(accessToken)) {
+        await pool.bindDevice(account.id).catch((error) => {
+          logger?.warn?.(`dsh-raccoon: 绑定可信设备失败（忽略）${error?.message ?? error}`);
+        });
+      }
+      await pool.grantDesktopPoints(account.id).catch(() => null);
+      await pool.fetchBalance(account.id).catch(() => null);
+
+      session.status = 'success';
+      session.account = pool.views().find((view) => view.id === account.id) ?? null;
+      logger?.info?.(`dsh-raccoon: 登录成功 ${account.name}（${account.id}）`);
+    } catch (error) {
+      session.status = 'error';
+      session.message = redact(error instanceof Error ? error.message : String(error));
+      logger?.warn?.(`dsh-raccoon: 登录失败 ${session.message}`);
+    }
+  }
+
+  /** 手动粘贴授权码（服务器部署 / 回调不通时）。 */
+  async function submitCode(rawCode) {
+    gc();
+    const code = String(rawCode ?? '').trim();
+    if (code === '') throw new UpstreamError('授权码不能为空', { code: UPSTREAM_CODE.INVALID_REQUEST });
+    // 允许整段回调地址直接贴进来
+    let parsed = code;
+    if (/^https?:\/\//i.test(code)) {
+      try {
+        parsed = new URL(code).searchParams.get('code') ?? '';
+      } catch {
+        parsed = '';
+      }
+    }
+    if (parsed === '') throw new UpstreamError('没能从这段内容里读到 code 参数', { code: UPSTREAM_CODE.INVALID_REQUEST });
+    const sessionId = crypto.randomUUID();
+    const session = {
+      id: sessionId,
+      state: '',
+      port: 0,
+      redirect: '',
+      authorizeUrl: '',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 5 * 60_000,
+      status: 'exchanging',
+      message: '',
+      account: null,
+      server: null,
+    };
+    sessions.set(sessionId, session);
+    await completeWithCode(session, parsed);
+    return {
+      sessionId,
+      status: session.status,
+      message: session.message,
+      account: session.account,
+    };
+  }
+
+  /** 查登录状态。 */
+  function poll(sessionId) {
+    gc();
+    const session = sessions.get(String(sessionId ?? ''));
+    if (session === undefined) {
+      return { status: 'unknown', message: '登录会话不存在或已过期，请重新发起', account: null };
+    }
+    return {
+      status: session.status,
+      message: session.message,
+      account: session.account,
+      authorizeUrl: session.authorizeUrl,
+      redirect: session.redirect,
+      expiresAt: session.expiresAt,
+    };
+  }
+
+  function cancel(sessionId) {
+    const session = sessions.get(String(sessionId ?? ''));
+    if (session === undefined) return false;
+    session.status = 'cancelled';
+    closeServer(session);
+    return true;
+  }
+
+  return { start, poll, submitCode, cancel, sessions };
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}

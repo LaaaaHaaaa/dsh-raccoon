@@ -1,8 +1,8 @@
 {
   "name": "dsh-raccoon",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "商汤小浣熊（SenseTime Raccoon）的 DeepSeek Harness 模型提供方：经 workbuddy2api 网关反代，提供模型目录、思考档位、图片输入、账号池与积分额度面板、网关托管操作（签到 / 余额 / 探活 / 请求日志）",
+  "description": "商汤小浣熊（SenseTime Raccoon）的 DeepSeek Harness 模型提供方：插件内登录、账号池、直连官方接口，提供模型目录、思考档位、图片输入、积分额度面板与设备保活",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/LaaaaHaaaa/dsh-raccoon.git"
@@ -38,9 +38,8 @@
     "dsh-bundle",
     "raccoon",
     "商汤小浣熊",
-    "workbuddy2api",
     "model-provider",
-    "reverse-proxy"
+    "xiaohuanxiong"
   ],
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.2.0",
@@ -82,8 +81,7 @@
   },
   "scripts": {
     "build:client": "node tools/build-client.mjs",
-    "test": "node test/validate.mjs && node test/config-mock.mjs && node test/translate-mock.mjs && node test/gateway-mock.mjs && node test/adapter-mock.mjs && node test/protocol-conformance.mjs && node test/routes-mock.mjs && node test/index-mock.mjs && node test/client-sandbox.mjs && node test/ui-render.mjs",
-    "test:live": "node test/live-gateway.mjs"
+    "test": "node test/validate.mjs && node test/config-mock.mjs && node test/upstream-mock.mjs && node test/http-mock.mjs && node test/translate-mock.mjs && node test/catalog-mock.mjs && node test/accounts-mock.mjs && node test/auth-mock.mjs && node test/adapter-mock.mjs && node test/protocol-conformance.mjs && node test/routes-mock.mjs && node test/index-mock.mjs && node test/client-sandbox.mjs && node test/ui-render.mjs"
   },
   "license": "MIT",
   "dependencies": {

@@ -7,6 +7,7 @@ const { BlockAssembler } = await import('@deepseek-ai/dsh-llm');
 const { readRaccoonConfig } = await import('../src/config.js');
 const { createCatalog } = await import('../src/catalog.js');
 const { RaccoonAdapter } = await import('../src/adapter.js');
+const { makeUpstream, makePool, makeAccount, sseResponse } = await import('./_env.mjs');
 
 const fail = [];
 const t = async (name, fn) => {
@@ -19,53 +20,23 @@ const t = async (name, fn) => {
   }
 };
 
-const MODELS = [
-  { id: 'raccoon:cn:glm-5', name: 'GLM-5', supports_reasoning: true, supports_tool_call: true, reasoning_supported_efforts: ['low', 'medium', 'high'] },
-];
-
-function gatewayFor(frames) {
-  const encoder = new TextEncoder();
-  const payload = frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).concat('data: [DONE]\n\n');
-  let i = 0;
-  return {
-    async listModels() { return MODELS; },
-    async openChatStream() {
-      return {
-        ok: true,
-        body: {
-          getReader() {
-            return {
-              async read() {
-                if (i >= payload.length) return { done: true };
-                return { done: false, value: encoder.encode(payload[i++]) };
-              },
-              cancel() { i = payload.length; return Promise.resolve(); },
-              releaseLock() {},
-            };
-          },
-        },
-      };
-    },
-    async panelGet() { return { accounts: [] }; },
-    async chatOnce() { return { choices: [{ message: { content: '' } }] }; },
-  };
-}
+const CATALOG = { code: 0, data: { categories: [{ type: 'chat', models: [{ model_name: 'glm-5', description: 'GLM-5', visible: true, params: { context_window: 200000 } }] }] } };
 
 async function run(frames, config = {}) {
   const cfg = readRaccoonConfig(config);
-  const gateway = gatewayFor(frames);
-  const catalog = createCatalog({ gateway, getConfig: () => cfg, logger: null });
-  const adapter = new RaccoonAdapter({ gateway, catalog, getConfig: () => cfg, logger: null });
+  const upstream = makeUpstream({ jsonHandler: () => CATALOG, streamHandler: () => sseResponse(frames) });
+  const pool = makePool([makeAccount()]);
+  const catalog = createCatalog({ upstream, pool, getConfig: () => cfg, logger: null });
+  const adapter = new RaccoonAdapter({ upstream, catalog, pool, getConfig: () => cfg, logger: null });
   const out = [];
   for await (const chunk of adapter.stream({
     provider: 'raccoon',
-    model: 'raccoon:cn:glm-5',
+    model: 'glm-5',
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   })) out.push(chunk);
   return out;
 }
 
-/** 校验流本身的形状契约。 */
 function assertShape(chunks) {
   const open = new Set();
   const seen = new Set();
@@ -76,24 +47,24 @@ function assertShape(chunks) {
       open.add(chunk.index);
       seen.add(chunk.index);
     } else if (chunk.type === 'block-end') {
-      assert.ok(open.has(chunk.index), `block-end 没有对应的 block-start：${chunk.index}`);
+      assert.ok(open.has(chunk.index), `block-end 没有对应 block-start：${chunk.index}`);
       open.delete(chunk.index);
     } else if (chunk.type === 'usage') {
       usageIndex = position;
     } else if (chunk.type === 'finish') {
       assert.equal(open.size, 0, 'finish 之前必须闭合所有块');
       if (usageIndex !== -1) assert.ok(usageIndex < position, 'usage 必须在 finish 之前');
-      const after = chunks.slice(position + 1);
-      assert.equal(after.length, 0, 'finish 之后不得再有分片');
+      assert.equal(chunks.slice(position + 1).length, 0, 'finish 之后不得再有分片');
     }
   });
 }
 
-await t('思考 + 正文：BlockAssembler 还原出两个文本块', async () => {
+await t('思考 + 正文：BlockAssembler 还原出两个块', async () => {
   const chunks = await run([
     { choices: [{ delta: { reasoning_content: '想一下' } }] },
     { choices: [{ delta: { content: '答案是 42' } }] },
     { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 6, total_tokens: 26 } },
+    'data: [DONE]\n\n',
   ]);
   assertShape(chunks);
   const assembler = new BlockAssembler();
@@ -106,12 +77,13 @@ await t('思考 + 正文：BlockAssembler 还原出两个文本块', async () =>
   assert.equal(assembler.finish.kind, 'stop');
 });
 
-await t('工具调用：assembler 得到可执行的 tool-call 块', async () => {
+await t('工具调用：assembler 得到可执行 tool-call 块', async () => {
   const chunks = await run([
     { choices: [{ delta: { content: '我查' } }] },
     { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_9', function: { name: 'bash', arguments: '{"cm' } }] } }] },
     { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'd":"ls"}' } }] } }] },
     { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+    'data: [DONE]\n\n',
   ]);
   assertShape(chunks);
   const assembler = new BlockAssembler();
@@ -122,11 +94,12 @@ await t('工具调用：assembler 得到可执行的 tool-call 块', async () =>
   assert.equal(assembler.finish.kind, 'tool-calls');
 });
 
-await t('max-tokens 截断时宿主会丢掉工具块，我们的终态与用量都对', async () => {
+await t('max-tokens 截断：宿主丢工具块，终态仍正确', async () => {
   const chunks = await run([
     { choices: [{ delta: { content: '半截' } }] },
     { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c', function: { name: 'x', arguments: '{}' } }] } }] },
     { choices: [{ delta: {}, finish_reason: 'length' }], usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } },
+    'data: [DONE]\n\n',
   ]);
   assertShape(chunks);
   const assembler = new BlockAssembler();
@@ -135,10 +108,8 @@ await t('max-tokens 截断时宿主会丢掉工具块，我们的终态与用量
   assert.equal(assembler.finish.kind, 'max-tokens');
 });
 
-await t('空响应产出 error 终态而不是空气泡', async () => {
-  const chunks = await run([
-    { choices: [{ delta: {}, finish_reason: 'stop' }] },
-  ]);
+await t('空响应产出 EMPTY_RESPONSE 而不是空气泡', async () => {
+  const chunks = await run([{ choices: [{ delta: {}, finish_reason: 'stop' }] }, 'data: [DONE]\n\n']);
   const finish = chunks.at(-1);
   assert.equal(finish.type, 'finish');
   assert.equal(finish.reason.kind, 'error');

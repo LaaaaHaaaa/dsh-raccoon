@@ -1,19 +1,21 @@
 /**
- * dsh-raccoon —— 商汤小浣熊的 DSH 模型提供方 Host 入口。
+ * dsh-raccoon —— 商汤小浣熊的 DSH 模型提供方 Host 入口（直连，不经网关）。
  *
- * 反代链路：DSH ──(OpenAI 兼容 /v1)──> workbuddy2api 网关 ──(官方桌面端协议)──> 商汤小浣熊。
- * 账号、登录、积分、签到、出口代理与 TLS 指纹全部由网关承担；本插件只做三件事：
- *  1. 把网关模型目录投影成 DSH provider `raccoon` 的可选模型（含思考档位与图片能力）；
- *  2. 把 DSH 的消息 / 工具 / 图片请求翻译成 OpenAI 体并流式回投影；
- *  3. 把网关的平台账号与积分额度搬到 DSH 设置面板（借用 qwenwork 的界面结构）。
+ * 链路：DSH ──> 本插件（登录 / 账号池 / 目录 / 对话）──> xiaohuanxiong.com 官方接口。
+ *
+ * 插件负责三件事：
+ *  1. 在插件内完成登录（浏览器 loopback 授权 / 手动贴 code），凭据存 DSH credentials；
+ *  2. 多账号池：自动选号、令牌刷新、设备心跳保活、积分与额度；
+ *  3. 把官方模型目录与流式对话投影成 DSH provider `raccoon`，并挂面板路由。
  */
 
-import { attributionHeaders } from '@deepseek-ai/dsh-llm';
 import { Config, PROVIDER_ID, PROVIDER_LABEL, ROUTE_PREFIX, readRaccoonConfig } from './config.js';
-import { createGateway } from './gateway.js';
-import { catalogKey, createCatalog } from './catalog.js';
+import { createUpstream } from './http.js';
+import { createAccountPool } from './accounts.js';
+import { createLoginManager } from './auth.js';
+import { createCatalog } from './catalog.js';
 import { RaccoonAdapter } from './adapter.js';
-import { createQuotaCache, createRaccoonRoutesHandler, pathnameOf, sendJson } from './routes.js';
+import { createRaccoonRoutesHandler, pathnameOf, sendJson } from './routes.js';
 
 export const name = 'llm-raccoon';
 export const inject = ['llm'];
@@ -23,29 +25,15 @@ export function apply(ctx, config) {
   const getConfig = () => readRaccoonConfig(config);
   const logger = ctx.logger;
 
-  const gateway = createGateway({
+  const upstream = createUpstream({ getConfig, logger });
+  const pool = createAccountPool({
+    getDshCredentials: () => ctx.get?.('credentials'),
+    upstream,
     getConfig,
     logger,
-    attribution: () => attributionHeaders(),
   });
-
-  const catalog = createCatalog({
-    getConfig,
-    gateway,
-    logger,
-  });
-
-  const quotaCache = createQuotaCache({ getConfig, gateway });
-
-  // 网关地址 / 通道 / 过滤条件变了：目录由 catalog 自行失效，账号与积分缓存要在这里作废。
-  let lastKey = catalogKey(getConfig());
-  const maybeInvalidate = () => {
-    const key = catalogKey(getConfig());
-    if (key !== lastKey) {
-      lastKey = key;
-      quotaCache.invalidate();
-    }
-  };
+  const catalog = createCatalog({ upstream, pool, getConfig, logger });
+  const login = createLoginManager({ upstream, pool, getConfig, logger });
 
   const directoryEntries = [];
   let directoryHandle = null;
@@ -64,12 +52,10 @@ export function apply(ctx, config) {
   if (cfg.enabled) {
     try {
       adapter = new RaccoonAdapter({
-        gateway,
+        upstream,
         catalog,
-        getConfig: () => {
-          maybeInvalidate();
-          return getConfig();
-        },
+        pool,
+        getConfig,
         logger,
         getAttachments: () => ctx.get?.('attachments'),
       });
@@ -90,7 +76,7 @@ export function apply(ctx, config) {
         },
         'dsh-raccoon: llm adapter & directory',
       );
-      logger?.info?.(`dsh-raccoon: 已注册 provider ${PROVIDER_ID} → ${cfg.baseUrl}（通道 ${cfg.targets.join(', ')}）`);
+      logger?.info?.(`dsh-raccoon: 已注册 provider ${PROVIDER_ID} → ${cfg.baseUrl}`);
     } catch (error) {
       logger?.error?.(`dsh-raccoon: provider 注册失败：${error?.message ?? error}`);
     }
@@ -98,51 +84,48 @@ export function apply(ctx, config) {
     logger?.info?.('dsh-raccoon: 已停用（设置里打开「启用商汤小浣熊模型提供方」）');
   }
 
-  // —— 目录预热：启动后异步拉一次，成功就通知 GUI 刷新选择器 ——
-  if (adapter !== null) {
-    let warm = true;
-    const warmUp = async () => {
-      for (let round = 0; round < 6; round += 1) {
-        try {
-          const entries = await catalog.list({ force: round === 0 ? undefined : true, signal: AbortSignal.timeout?.(getConfig().timeouts.catalogMs) });
-          if (entries.length > 0) {
-            publishModelsChanged();
-            warm = false;
-            return;
-          }
-        } catch (error) {
-          logger?.warn?.(`dsh-raccoon: 目录预热失败：${error?.message ?? error}`);
+  // —— 账号池就绪后预热目录 ——
+  ctx.inject(['credentials'], () => {
+    void (async () => {
+      await pool.load({ force: true }).catch(() => undefined);
+      const entries = await catalog.list({ force: true }).catch(() => []);
+      if (entries.length > 0) publishModelsChanged();
+      // 登录过账号就顺手刷一遍余额与保活。
+      if (pool.list().length > 0) {
+        for (const account of pool.list()) {
+          if (account.disabled) continue;
+          void pool.refresh(account.id).catch(() => undefined);
+          void pool.fetchBalance(account.id).catch(() => undefined);
         }
-        await new Promise((resolve) => setTimeout(resolve, 5_000).unref?.());
       }
-      warm = false;
-    };
-    void warmUp();
-    ctx.effect(
-      () => () => {
-        warm = false;
-      },
-      'dsh-raccoon: catalog warmup',
-    );
-  }
+    })();
+  });
 
-  // —— 凭据 / webServer 就绪后挂面板路由 ——
+  // 没有 credentials 服务的宿主也要能跑：延迟一点自己加载一次。
+  setTimeout(() => {
+    void (async () => {
+      await pool.load().catch(() => undefined);
+      if (catalog.error() === null && pool.list().length > 0) {
+        const entries = await catalog.list().catch(() => []);
+        if (entries.length > 0) publishModelsChanged();
+      }
+    })();
+  }, 3_000).unref?.();
+
+  ctx.effect(() => {
+    const stop = pool.startKeepAlive();
+    return () => stop();
+  }, 'dsh-raccoon: keep-alive');
+
+  // —— 面板路由 ——
   ctx.inject(['webServer'], (webCtx) => {
     const webServer = webCtx.get?.('webServer') ?? webCtx.webServer;
     if (webServer === undefined || typeof webServer.register !== 'function') return;
-    const handler = createRaccoonRoutesHandler({
-      rootCtx: ctx,
-      getConfig,
-      gateway,
-      catalog,
-      quotaCache,
-      logger,
-    });
+    const handler = createRaccoonRoutesHandler({ getConfig, upstream, pool, catalog, login, logger });
     const dispose = webServer.register({
       kind: 'prefix',
       path: ROUTE_PREFIX,
       handler: async (req, res, peer) => {
-        maybeInvalidate();
         try {
           const handled = await handler(req, res, peer);
           if (handled === true) return;
@@ -157,14 +140,19 @@ export function apply(ctx, config) {
     webCtx.effect(() => dispose, 'dsh-raccoon: panel web routes');
   });
 
-  // —— 后台积分刷新（面板与输入框胶囊用）——
+  // —— 后台刷新积分 / 目录 ——
   ctx.effect(
     () => {
       const minutes = getConfig().panel.quotaRefreshMinutes;
       if (minutes <= 0 || !getConfig().enabled) return () => {};
       const timer = setInterval(() => {
-        void quotaCache.providers({ force: true }).catch(() => undefined);
-        void catalog.refresh().then(() => publishModelsChanged()).catch(() => undefined);
+        void (async () => {
+          for (const account of pool.list()) {
+            if (account.disabled) continue;
+            await pool.fetchBalance(account.id).catch(() => null);
+          }
+          await catalog.list({ force: true }).then(() => publishModelsChanged()).catch(() => undefined);
+        })();
       }, Math.max(1, minutes) * 60_000);
       timer.unref?.();
       return () => clearInterval(timer);
