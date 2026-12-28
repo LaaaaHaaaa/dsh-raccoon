@@ -173,6 +173,17 @@ await t('401 会强制刷新令牌并重试', async () => {
   assert.equal(upstream.calls.stream[1].headers.authorization, 'Bearer token-access-1-refreshed');
 });
 
+await t('自动保活关闭时，401 不刷新令牌', async () => {
+  const authError = new UpstreamError('authorization_verify_error', { code: 'ACCOUNT_TOKEN_INVALID', status: 401 });
+  const { adapter, pool } = build({
+    config: { retry: { maxAttempts: 3, baseMs: 1 }, accounts: { autoKeepAlive: false } },
+    streamHandler: () => authError,
+  });
+  const out = await collect(adapter.stream({ provider: 'raccoon', model: 'glm-5', messages: [] })).catch((error) => [error]);
+  assert.equal(pool.calls.refresh.length, 0, '关闭自动保活后适配器不得调 refresh');
+  assert.ok(out.length > 0);
+});
+
 await t('流中途失败不重试，保留已产出内容并给 error 终态', async () => {
   const mid = new UpstreamError('空闲超时', { code: 'TIMEOUT', retriable: true });
   const { adapter, upstream } = build({

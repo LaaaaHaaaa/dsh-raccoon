@@ -73,6 +73,20 @@ DSH 会话
 每轮结果落到账号记录的 `lastAliveAt / lastAliveOk / lastAliveMessage`，面板显示「上次保活 · 成功/失败 · 失败原因」，
 并提供「立即保活」（`POST /plugins/dsh-raccoon/keepalive/run`）。
 
+### 「自动保活」总开关（`accounts.autoKeepAlive`，默认 `true`）
+
+适合两台电脑都装了本插件、但只想让其中一台负责保活的场景：
+
+- **开启（默认）**：保持上面的保活与刷新行为。
+- **关闭**：本机进入「只使用、不保活、不刷新凭证」模式——
+  1. 启动后 8 秒的首轮与周期保活定时任务直接跳过；
+  2. `pool.refresh()`（含 `force:true`）一律拒绝，不会打 `/auth/v1/refresh`，也不会写回桌面端 `auth.json`；
+  3. 选号（`acquire`）不做到期前刷新；对话 401、拉模型目录 401、保活验活 401 都不触发强制刷新；
+  4. 设备心跳不发送；面板上的「立即保活 / 刷新令牌 / 设备心跳」按钮禁用且接口返回 409。
+
+注意：上游轮换 `refresh_token` 时，关闭保活的电脑不会自动拿到新令牌。本机令牌过期后，
+从开启保活的主机「导出」账号 JSON 再在本机「导入」（或本机重新登录一次）即可继续使用。
+
 **能否续期只看「有没有 `refresh_token`」，不看令牌的 `iss`。** 实测官方现在连个人号也签
 `iss=xiaohuanxiong.com/iam`（`sub=pu-…`、`registration_type=sms`、`orgs=[]`），所以旧的
 「iss 带 /iam = 企业令牌不可刷新」判据是错的；workbuddy2api 导出时正是按那个判据把 refresh_token 丢了。

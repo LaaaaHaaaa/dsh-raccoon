@@ -259,6 +259,37 @@ await t('保活：状态查询与立即保活', async () => {
   assert.equal(typeof one.json.ok, 'boolean');
 });
 
+await t('自动保活关闭时，手动刷新令牌与心跳接口返回 409 且不调上游刷新', async () => {
+  // 通过路由拿 getConfig 依赖：routes-mock 的配置来自外部 readRaccoonConfig 引用，
+  // 这里直接用独立 handler 验证 409 分支。
+  const { createRaccoonRoutesHandler } = await import('../src/routes.js');
+  const { readRaccoonConfig } = await import('../src/config.js');
+  const { makePool, makeUpstream } = await import('./_env.mjs');
+  const p = makePool([{ id: 'off-r', name: 'off', accessToken: 'tok', refreshToken: 'rt', expiresAt: 1 }]);
+  let refreshCalls = 0;
+  p.refresh = async () => { refreshCalls += 1; };
+  const handler = createRaccoonRoutesHandler({
+    getConfig: () => readRaccoonConfig({ accounts: { autoKeepAlive: false } }),
+    upstream: makeUpstream(),
+    pool: p,
+    catalog: { list: async () => [], reset() {} },
+    login: {},
+    logger: null,
+  });
+  for (const action of ['refresh', 'heartbeat']) {
+    const chunks = [];
+    const res = { writableEnded: false, writeHead(s) { this.status = s; }, end(b) { if (b) chunks.push(b); this.writableEnded = true; } };
+    const req = {
+      url: `/plugins/dsh-raccoon/account/off-r/${action}`,
+      method: 'POST',
+      on(ev, cb) { if (ev === 'end') cb(); },
+    };
+    await handler(req, res, { principal: { kind: 'owner' } });
+    assert.equal(res.status, 409);
+  }
+  assert.equal(refreshCalls, 0);
+});
+
 await t('未知子路径 404', async () => {
   const out = await call('/plugins/dsh-raccoon/nope');
   assert.equal(out.status, 404);

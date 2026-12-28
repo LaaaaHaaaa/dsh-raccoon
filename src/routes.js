@@ -371,6 +371,10 @@ export function createRaccoonRoutesHandler(deps) {
             return true;
           }
           case 'refresh': {
+            if (getConfig().accounts.autoKeepAlive === false) {
+              sendJson(res, 409, { error: 'auto-keepalive-disabled', message: '自动保活已关闭：本机不会刷新令牌（避免踢掉另一台电脑的登录态）' });
+              return true;
+            }
             await pool.refresh(id, { force: true });
             await pool.syncUserInfo(id).catch(() => undefined);
             sendJson(res, 200, { ok: true, account: pool.views().find((view) => view.id === id) ?? null });
@@ -420,6 +424,10 @@ export function createRaccoonRoutesHandler(deps) {
             return true;
           }
           case 'heartbeat': {
+            if (getConfig().accounts.autoKeepAlive === false) {
+              sendJson(res, 409, { error: 'auto-keepalive-disabled', message: '自动保活已关闭：本机不发送设备心跳' });
+              return true;
+            }
             const ok = await pool.heartbeat(id);
             sendJson(res, 200, { ok });
             return true;

@@ -216,7 +216,7 @@ export class RaccoonAdapter extends LlmAdapter {
           this.logger?.warn?.(`dsh-raccoon: ${entry.id} 失败（第 ${attempt}/${attempts} 次，${emitted ? '流中' : '首帧前'}，${code}）：${error?.message ?? error}`);
         }
         // 令牌失效：强制刷新一次再重试（不算「流中」，前提是还没产出内容）。
-        if (!emitted && AUTH_CODES.has(code) && !refreshedOnce) {
+        if (!emitted && AUTH_CODES.has(code) && !refreshedOnce && cfg.accounts.autoKeepAlive !== false) {
           refreshedOnce = true;
           // 刷新后重新用同一个号（它刚失败但令牌已换新），所以不把它加入排除列表。
           triedAccounts.length = 0;

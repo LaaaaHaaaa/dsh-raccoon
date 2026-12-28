@@ -49,7 +49,7 @@ const DEFAULTS = {
   enabled: true,
   baseUrl: 'https://xiaohuanxiong.com',
   login: { callbackPort: 53682, sessionTtlMinutes: 10, appName: '商汤小浣熊' },
-  accounts: { autoSelect: 'round-robin', keepAliveMinutes: 30, refreshBeforeExpiryMinutes: 30, grantDesktopPoints: true },
+  accounts: { autoSelect: 'round-robin', autoKeepAlive: true, keepAliveMinutes: 30, refreshBeforeExpiryMinutes: 30, grantDesktopPoints: true },
   generation: { contextWindow: 200000, maxOutputTokens: 32768, defaultEffort: '', temperature: null, sendMaxTokens: true },
   images: { mode: 'auto', maxImages: 4, maxPerImageBytes: 4194304, maxTotalBytes: 12582912, pixelBudget: 8294400 },
   reasoning: { enabled: true, effortMap: {} },
@@ -449,11 +449,11 @@ function AccountCard({ account, busy, onAction, state }) {
           <Button size="sm" variant="ghost" loading={busy === 'test'} onClick={() => onAction(account, 'test')}>测试</Button>
           <Button size="sm" variant="ghost" loading={busy === 'select'} onClick={() => onAction(account, 'select')}>设为当前选用</Button>
           <Button size="sm" variant="ghost" loading={busy === 'quota'} onClick={() => onAction(account, 'quota')}>查积分</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'keepalive'} onClick={() => onAction(account, 'keepalive')}>立即保活</Button>
+          <Button size="sm" variant="ghost" disabled={state?.keepAlive?.autoKeepAlive === false} loading={busy === 'keepalive'} onClick={() => onAction(account, 'keepalive')}>立即保活</Button>
           <Button size="sm" variant="ghost" loading={busy === 'checkin'} onClick={() => onAction(account, 'checkin')}>签到状态</Button>
           <Button size="sm" variant="ghost" loading={busy === 'bills'} onClick={() => onAction(account, 'bills')}>账单</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'refresh'} onClick={() => onAction(account, 'refresh')}>刷新令牌</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'heartbeat'} onClick={() => onAction(account, 'heartbeat')}>设备心跳</Button>
+          <Button size="sm" variant="ghost" disabled={state?.keepAlive?.autoKeepAlive === false} loading={busy === 'refresh'} onClick={() => onAction(account, 'refresh')}>刷新令牌</Button>
+          <Button size="sm" variant="ghost" disabled={state?.keepAlive?.autoKeepAlive === false} loading={busy === 'heartbeat'} onClick={() => onAction(account, 'heartbeat')}>设备心跳</Button>
           <Button size="sm" variant="ghost" loading={busy === 'models'} onClick={() => onAction(account, 'models')}>刷新模型</Button>
           <Button size="sm" variant="ghost" loading={busy === 'mobile-grant'} onClick={() => onAction(account, 'mobile-grant')}>领移动端奖励</Button>
           <Button size="sm" variant="ghost" loading={busy === 'toggle'} onClick={() => onAction(account, account.disabled ? 'enable' : 'disable')}>
@@ -473,9 +473,10 @@ function AccountCard({ account, busy, onAction, state }) {
   );
 }
 
-function AccountsTab({ state, error, loading, reload, busyAction, onAction, notice, onLoggedIn, onPool, onKeepAlive, onBatchCheckin, onAdoptDesktop, onExport, onImport }) {
+function AccountsTab({ settings, state, error, loading, reload, busyAction, onAction, notice, onLoggedIn, onPool, onKeepAlive, onBatchCheckin, onAdoptDesktop, onExport, onImport }) {
   const accounts = state?.accounts ?? [];
   const totals = state?.totals ?? { points: 0, accounts: 0, usable: 0 };
+  const autoKeepAlive = settings.value.accounts?.autoKeepAlive !== false;
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
   const [importResult, setImportResult] = useState('');
@@ -497,15 +498,27 @@ function AccountsTab({ state, error, loading, reload, busyAction, onAction, noti
         <SettingsRow
           title="令牌保活"
           sub
-          description={state?.keepAlive === undefined
-            ? '尚未运行'
-            : `${state.keepAlive.enabled ? `每 ${state.keepAlive.intervalMinutes} 分钟` : '周期保活已关闭（可手动跑）'} · 上次 ${formatTimeAgo((state.keepAlive.lastRunAt ?? 0) * 1000)} · 成功 ${state.keepAlive.lastOk} / 失败 ${state.keepAlive.lastFailed}`}
+          description={!autoKeepAlive
+            ? '已关闭：本机不做任何自动保活，遇到 401/令牌过期也绝不刷新凭证（适合只使用、由另一台电脑保活的场景）。'
+            : state?.keepAlive === undefined
+              ? '尚未运行'
+              : `${state.keepAlive.enabled ? `每 ${state.keepAlive.intervalMinutes} 分钟` : '周期保活已暂停（间隔为 0）'} · 上次 ${formatTimeAgo((state.keepAlive.lastRunAt ?? 0) * 1000)} · 成功 ${state.keepAlive.lastOk} / 失败 ${state.keepAlive.lastFailed}`}
           note={state?.keepAlive?.lastFailed > 0 ? '有账号保活失败，见账号卡片上的原因或日志' : undefined}
           noteTone="warn"
           control={(
-            <Button size="sm" variant="subtle" loading={busyAction === '__keepalive'} onClick={() => onKeepAlive()}>
-              立即保活
-            </Button>
+            <Row gap="0.5rem" align="center">
+              <Switch
+                checked={autoKeepAlive}
+                aria-label="自动保活"
+                onChange={async (next) => {
+                  await settings.setField('accounts', { ...(settings.value.accounts ?? DEFAULTS.accounts), autoKeepAlive: next });
+                  await reload();
+                }}
+              />
+              <Button size="sm" variant="subtle" disabled={!autoKeepAlive} loading={busyAction === '__keepalive'} onClick={() => onKeepAlive()}>
+                立即保活
+              </Button>
+            </Row>
           )}
         />
         <SettingsRow
@@ -772,7 +785,7 @@ function AdvancedTab({ settings }) {
         />
         <NumberRow
           title="令牌到期前刷新（分钟）"
-          description="0 = 只在收到 401 时刷新"
+          description="0 = 只在收到 401 时刷新；「自动保活」关闭时完全不刷新"
           value={accounts.refreshBeforeExpiryMinutes}
           min={0}
           max={10080}
@@ -780,7 +793,7 @@ function AdvancedTab({ settings }) {
         />
         <NumberRow
           title="保活间隔（分钟）"
-          description="刷令牌 + 设备心跳；0 = 关闭"
+          description="刷令牌 + 设备心跳；0 = 关闭周期任务；受「自动保活」总开关控制"
           value={accounts.keepAliveMinutes}
           min={0}
           max={1440}
@@ -1405,6 +1418,7 @@ function RaccoonSettingsPage(props) {
                 reload={reload}
                 busyAction={busyAction}
                 onAction={onAction}
+                settings={settings}
                 notice={notice}
                 onLoggedIn={onLoggedIn}
                 onPool={onPool}

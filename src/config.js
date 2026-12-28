@@ -36,6 +36,7 @@ export const CONFIG_DEFAULTS = Object.freeze({
   },
   accounts: {
     autoSelect: 'round-robin',
+    autoKeepAlive: true,
     keepAliveMinutes: 30,
     refreshBeforeExpiryMinutes: 30,
     grantDesktopPoints: true,
@@ -149,12 +150,17 @@ export const Config = z.object({
         .number()
         .default(CONFIG_DEFAULTS.accounts.keepAliveMinutes)
         .volatile()
-        .description('可信设备心跳与令牌保活间隔（分钟，0 = 关闭）'),
+        .description('可信设备心跳与令牌保活间隔（分钟，0 = 关闭周期保活；是否刷新令牌由「自动保活」总开关控制）'),
+      autoKeepAlive: z
+        .boolean()
+        .default(CONFIG_DEFAULTS.accounts.autoKeepAlive)
+        .volatile()
+        .description('自动保活与自动刷新令牌总开关：关闭后不做任何周期/手动保活，也不在任何情况下刷新令牌（适合多电脑共用一号，只让一台保活）'),
       refreshBeforeExpiryMinutes: z
         .number()
         .default(CONFIG_DEFAULTS.accounts.refreshBeforeExpiryMinutes)
         .volatile()
-        .description('令牌到期前多少分钟自动刷新（0 = 只在 401 时刷新）'),
+        .description('令牌到期前多少分钟自动刷新（0 = 只在 401 时刷新；「自动保活」关闭时不刷新）'),
       grantDesktopPoints: z
         .boolean()
         .default(CONFIG_DEFAULTS.accounts.grantDesktopPoints)
@@ -370,6 +376,7 @@ export function readRaccoonConfig(raw) {
     },
     accounts: {
       autoSelect,
+      autoKeepAlive: cleanBool(accounts.autoKeepAlive, CONFIG_DEFAULTS.accounts.autoKeepAlive),
       keepAliveMinutes: cleanNumber(accounts.keepAliveMinutes, CONFIG_DEFAULTS.accounts.keepAliveMinutes, 0, 1_440),
       refreshBeforeExpiryMinutes: cleanNumber(accounts.refreshBeforeExpiryMinutes, CONFIG_DEFAULTS.accounts.refreshBeforeExpiryMinutes, 0, 10_080),
       grantDesktopPoints: cleanBool(accounts.grantDesktopPoints, CONFIG_DEFAULTS.accounts.grantDesktopPoints),

@@ -166,6 +166,7 @@ export function createCatalog({ upstream, pool, getConfig, logger }) {
         try {
           entries = await fetchCatalog(account, cfg, signal);
         } catch (error) {
+          if (cfg.accounts.autoKeepAlive === false) throw error;
           if (error?.code !== UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED && error?.code !== UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID) throw error;
           const refreshed = await pool.refresh(account.id, { force: true });
           entries = await fetchCatalog(refreshed, cfg, signal);

@@ -359,6 +359,37 @@ await t('保活全量：汇总成功与失败，状态可读', async () => {
   assert.equal(status.enabled, true);
 });
 
+await t('自动保活关闭：到期不刷、强制不刷、心跳与保活全跳过', async () => {
+  const hitPaths = [];
+  const mutable = readRaccoonConfig({ accounts: { autoKeepAlive: false } });
+  const { pool } = makePool({
+    config: mutable,
+    jsonHandler: async (p) => {
+      hitPaths.push(p);
+      if (p.includes('user_info')) throw new UpstreamError('expired', { code: 'ACCOUNT_TOKEN_INVALID', status: 401 });
+      return { code: 0, data: {} };
+    },
+  });
+  const soon = Math.floor(Date.now() / 1000) + 60;
+  await pool.upsert(makeAccount({ id: 'off-1', expiresAt: soon, refreshToken: 'rt-off-1' }));
+  assert.equal(pool.needsRefresh(pool.get('off-1')), false, '到期前也不刷新');
+  const acq = await pool.acquire();
+  assert.equal(acq.id, 'off-1');
+  await assert.rejects(() => pool.refresh('off-1', { force: true }), /自动保活已关闭/u);
+  assert.equal(await pool.heartbeat('off-1'), false);
+  const one = await pool.keepAliveOne('off-1');
+  assert.equal(one.skipped, true);
+  const all = await pool.keepAliveAll({ force: true });
+  assert.equal(all.skipped, true);
+  assert.equal(pool.keepAliveStatus().enabled, false);
+  assert.equal(pool.keepAliveStatus().autoKeepAlive, false);
+  assert.equal(hitPaths.length, 0, `关闭期间不得发出任何上游保活/刷新请求，实际：${hitPaths.join(',')}`);
+
+  // 重新打开后恢复自动刷新
+  mutable.accounts.autoKeepAlive = true;
+  assert.equal(pool.needsRefresh(pool.get('off-1')), true);
+});
+
 await t('冷却中的账号不参与选号', async () => {
   const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream: makeUpstream(), getConfig: () => cfg, logger: null, ...paths() });
   await pool.upsert(makeAccount({ id: 'c1', uid: 'c1', quota: { balance: 999 } }));

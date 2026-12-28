@@ -103,11 +103,12 @@ export function apply(ctx, config) {
       await pool.load({ force: true }).catch(() => undefined);
       const entries = await catalog.list({ force: true }).catch(() => []);
       if (entries.length > 0) publishModelsChanged();
-      // 登录过账号就顺手刷一遍余额与保活。
+      // 登录过账号就顺手刷一遍余额；「自动保活」开启时才顺手刷新临期令牌。
       if (pool.list().length > 0) {
+        const autoKeepAlive = getConfig().accounts.autoKeepAlive !== false;
         for (const account of pool.list()) {
           if (account.disabled) continue;
-          void pool.refresh(account.id).catch(() => undefined);
+          if (autoKeepAlive) void pool.refresh(account.id).catch(() => undefined);
           void pool.fetchBalance(account.id).catch(() => undefined);
         }
       }

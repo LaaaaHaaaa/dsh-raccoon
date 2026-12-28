@@ -364,9 +364,9 @@ export function createAccountPool({
     await persist();
   }
 
-  /** 令牌是否该刷新：IAM 令牌不刷；没有 RT 不刷；到期前 N 分钟或已过期则刷。 */
+  /** 令牌是否该刷新：先受「自动保活」总开关约束；再要求有 RT 且到期余量不足。 */
   function needsRefresh(account, cfg) {
-    if (account.disabled) return false;
+    if (cfg.accounts.autoKeepAlive === false || account.disabled) return false;
     // 判定标准是「有没有 refresh_token」，不是令牌的 iss：
     // 官方现在连个人号也签 `iss=.../iam`，但它同样可能带 refresh_token。
     if (typeof account.refreshToken !== 'string' || account.refreshToken === '') return false;
@@ -383,6 +383,11 @@ export function createAccountPool({
     await load();
     const account = get(id);
     if (account === undefined) throw new UpstreamError('账号不存在', { code: UPSTREAM_CODE.INVALID_REQUEST });
+    if (getConfig().accounts.autoKeepAlive === false) {
+      throw new UpstreamError('自动保活已关闭：本机不刷新令牌（请在开启自动保活的主机上保活，或到面板重新导入/登录新凭证）', {
+        code: UPSTREAM_CODE.INVALID_REQUEST,
+      });
+    }
     if (!force && !needsRefresh(account, getConfig())) return account;
     if (refreshing.has(id)) return refreshing.get(id);
     const task = (async () => {
@@ -502,6 +507,7 @@ export function createAccountPool({
 
   /** 设备心跳（保活用；失败不抛）。 */
   async function heartbeat(id) {
+    if (getConfig().accounts.autoKeepAlive === false) return false;
     await load();
     const account = get(id);
     if (account === undefined) return false;
@@ -598,6 +604,9 @@ export function createAccountPool({
    * 任何一步失败都只记在这个账号上，不影响其它账号。
    */
   async function keepAliveOne(id) {
+    if (getConfig().accounts.autoKeepAlive === false) {
+      return { id, ok: false, skipped: true, message: '自动保活已关闭' };
+    }
     await load();
     const account = get(id);
     if (account === undefined) return { id, ok: false, message: '账号不存在' };
@@ -656,6 +665,9 @@ export function createAccountPool({
 
   /** 对所有账号做一轮保活，返回汇总。 */
   async function keepAliveAll({ force = false } = {}) {
+    if (getConfig().accounts.autoKeepAlive === false) {
+      return { skipped: true, reason: '自动保活已关闭', total: 0, ok: 0, failed: 0, results: [] };
+    }
     if (keepAliveState.running) return { skipped: true, ...keepAliveState.lastResult };
     const cfg = getConfig();
     if (!cfg.enabled) return { skipped: true, reason: '插件已停用' };
@@ -721,7 +733,8 @@ export function createAccountPool({
     const cfg = getConfig();
     const last = keepAliveState.lastResult;
     return {
-      enabled: cfg.enabled && cfg.accounts.keepAliveMinutes > 0,
+      enabled: cfg.enabled && cfg.accounts.autoKeepAlive !== false && cfg.accounts.keepAliveMinutes > 0,
+      autoKeepAlive: cfg.accounts.autoKeepAlive !== false,
       intervalMinutes: cfg.accounts.keepAliveMinutes,
       running: keepAliveState.running,
       lastRunAt: keepAliveState.lastRunAt,

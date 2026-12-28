@@ -139,6 +139,18 @@ await t('令牌失效时强制刷新一次再重试', async () => {
   assert.equal(pool.calls.refresh[0].force, true);
 });
 
+await t('自动保活关闭时，目录 401 不刷新令牌', async () => {
+  const { catalog, pool } = build({
+    config: { accounts: { autoKeepAlive: false } },
+    jsonHandler: () => {
+      throw new UpstreamError('authorization_verify_error', { code: 'ACCOUNT_TOKEN_INVALID', status: 401 });
+    },
+  });
+  const entries = await catalog.list({ force: true });
+  assert.deepEqual(entries, []);
+  assert.equal(pool.calls.refresh.length, 0, '关闭自动保活后目录不得调 refresh');
+});
+
 await t('目录失败时保留上一次结果并记录错误', async () => {
   let ok = true;
   const { catalog } = build({
