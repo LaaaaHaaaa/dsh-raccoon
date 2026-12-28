@@ -1,6 +1,6 @@
 {
   "name": "dsh-raccoon",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "description": "商汤小浣熊（SenseTime Raccoon）的 DeepSeek Harness 模型提供方：插件内登录（网页授权/微信扫码/桌面端导入）、显式勾选的账号池、活动与积分面板，直连官方接口",
   "repository": {

@@ -975,7 +975,13 @@ export function createAccountPool({
     if (account === undefined) throw new UpstreamError('账号不存在', { code: UPSTREAM_CODE.INVALID_REQUEST });
     const cfg = getConfig();
     const community = communityOriginOf(cfg.baseUrl);
-    const headers = { ...desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }), accept: 'application/json' };
+    // 桌面端网页桥会给活动接口带 X-Client-Name / X-Client-Page，这里一并对齐。
+    const headers = {
+      ...desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }),
+      accept: 'application/json',
+      'X-Client-Name': '@raccoon/office-desktop',
+      'X-Client-Page': 'home',
+    };
     const calendar = await checkinCalendar(id);
     if (calendar.done) return { id, status: 'already', message: '今天已经打过卡', calendar };
     const task = await activityCase(id);

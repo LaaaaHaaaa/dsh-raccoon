@@ -93,9 +93,20 @@ DSH 会话
 | 登记本地 turn | `POST /api/web/office/v3/activity_cases/local_turns {activity_code,session_id,turn_id}` | 200 |
 | 查询 / 结算 | `POST …/local_turns/status`、`…/complete` | 200，但 `checkin.status = ineligible` |
 
-**结论**：接口层都能通，但 `local_turns` 判定 `ineligible` —— 上游要求「桌面端真实会话记录」（native 侧建的 session/turn），
-纯 HTTP 伪造的 session/turn 不被认可；跑过活动案例也不计入。插件因此提供：日历展示 + 一键打卡（会真实跑一次案例再登记），
-结果如实回报（success / ineligible），不伪造成功。
+### 逆向结论（2026-12-28，1.3.7 安装包 + 真账号）
+
+- `local_turns` 的请求来自网页侧桥（`enableLocalActivityCompletions`），头里只多带桌面桥的
+  `X-Client-Name / X-Client-Platform / X-Client-Version / X-Client-Page`（已对齐），body 只有
+  `{activity_code, session_id, turn_id}`；
+- 服务端**不看**这几个头，而是按 `session_id + turn_id` 去查**该会话已落库的消息/turn 记录**：
+  我们自建的会话 `GET /api/web/office/v3/sessions/{id}/messages` 返回 `messages: []`，于是判定 `ineligible`；
+- 服务端没有对外开放「写消息」接口：`POST/PUT /sessions/{id}/messages` 404、`PATCH /sessions/{id}` 只接 `title`
+  （400 提示 `UpdateSessionRequest.title required`）、`sessions/upsert` 与 `mobile-relay/upsert` 在远端 404
+  （那两个是桌面本地 `localApi.js` 的本地路由）；
+- 桌面端的会话消息存在本地 SQLite，由原生侧通道上行，Web/远端没有等价写入口。
+
+因此**纯接口无法补 turn 记录 → 打卡不可伪造**。插件保留：日历展示 + 一键打卡（真实跑一次案例并登记），
+结果如实回报 `ineligible`，不伪造成功。
 
 ## 任务与签到领取
 
