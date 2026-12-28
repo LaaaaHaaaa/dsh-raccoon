@@ -1010,6 +1010,7 @@ function ActivitiesTab({ state, reload }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [taskReport, setTaskReport] = useState([]);
+  const [captchaParam, setCaptchaParam] = useState('');
   const allClaimed = (data?.tasks?.newUserTasks ?? []).every((task) => task.status === 'completed');
   const load = useCallback(async () => {
     setBusy(true);
@@ -1023,6 +1024,24 @@ function ActivitiesTab({ state, reload }) {
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
+
+  const claimWithCaptcha = useCallback(async () => {
+    setBusy(true);
+    try {
+      const out = await api('/tasks/claim-daily', { method: 'POST', body: { captchaParam } });
+      const rows = (out.results ?? []).map((row) => {
+        const account = (state?.accounts ?? []).find((a) => a.id === row.id);
+        return { id: row.id, name: account?.name, text: `${row.status}${row.points ? ` · ${row.points} 分` : ''}${row.message ? ` · ${row.message}` : ''}` };
+      });
+      setTaskReport(rows);
+      await load();
+      await reload();
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [captchaParam, state, load, reload]);
 
   const runTasks = useCallback(async () => {
     setBusy(true);
@@ -1074,6 +1093,26 @@ function ActivitiesTab({ state, reload }) {
             <Button size="sm" variant="primary" loading={busy} onClick={() => { void runTasks(); }}>
               一键完成
             </Button>
+          )}
+        />
+        <SettingsRow
+          title="用验证码参数领取签到"
+          sub
+          layout="block"
+          description="官方要阿里云滑块验证码。若你在别处拿到了 captcha_param（例如自己过码），贴进来可以对当前账号补领一次。"
+          control={(
+            <Row gap="0.4rem" wrap>
+              <TextInput
+                value={captchaParam}
+                placeholder="captcha_param"
+                spellCheck={false}
+                onChange={(event) => setCaptchaParam(event.target.value)}
+                style={{ minWidth: '16rem' }}
+              />
+              <Button size="sm" variant="subtle" loading={busy} disabled={captchaParam.trim() === ''} onClick={() => { void claimWithCaptcha(); }}>
+                提交领取
+              </Button>
+            </Row>
           )}
         />
         {taskReport.length > 0 ? (
