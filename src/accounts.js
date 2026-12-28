@@ -11,7 +11,6 @@ import path from 'node:path';
 import {
   ENDPOINTS,
   desktopHeaders,
-  isIamToken,
   normalizeDeviceProfile,
   parseUserInfo,
   tokenExpiry,
@@ -68,7 +67,7 @@ export function toAccountView(account) {
     expiresAt: account.expiresAt ?? 0,
     expiresInSec,
     hasRefreshToken: typeof account.refreshToken === 'string' && account.refreshToken !== '',
-    iam: isIamToken(account.accessToken),
+    iam: (account.refreshToken ?? '') === '',
     createdAt: account.createdAt ?? 0,
     lastUsedAt: account.lastUsedAt ?? 0,
     lastRefreshAt: account.lastRefreshAt ?? 0,
@@ -308,7 +307,8 @@ export function createAccountPool({
   /** 令牌是否该刷新：IAM 令牌不刷；没有 RT 不刷；到期前 N 分钟或已过期则刷。 */
   function needsRefresh(account, cfg) {
     if (account.disabled) return false;
-    if (isIamToken(account.accessToken)) return false;
+    // 判定标准是「有没有 refresh_token」，不是令牌的 iss：
+    // 官方现在连个人号也签 `iss=.../iam`，但它同样可能带 refresh_token。
     if (typeof account.refreshToken !== 'string' || account.refreshToken === '') return false;
     const expiresAt = Number(account.expiresAt ?? 0);
     if (!Number.isFinite(expiresAt) || expiresAt <= 0) return false;
@@ -558,7 +558,7 @@ export function createAccountPool({
         steps.push('verify');
       } catch (error) {
         const authProblem = error?.code === UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED || error?.code === UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID;
-        if (authProblem && !refreshed && !isIamToken(account.accessToken) && (account.refreshToken ?? '') !== '') {
+        if (authProblem && !refreshed && (account.refreshToken ?? '') !== '') {
           await refresh(id, { force: true });
           await syncUserInfo(id);
           steps.push('refresh-after-401', 'verify');
@@ -578,7 +578,9 @@ export function createAccountPool({
       const authProblem = error?.code === UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED || error?.code === UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID;
       // 令牌类失败给一句人话，面板直接显示这句；其它错误保留上游原文。
       const message = authProblem
-        ? (isIamToken(account.accessToken) ? '登录已失效（IAM 令牌无法自动续期，请重新登录）' : '登录已失效，请重新登录')
+        ? ((account.refreshToken ?? '') === ''
+          ? '登录已失效，且这份凭证没有 refresh_token，无法自动续期，请重新登录'
+          : '登录已失效，请重新登录')
         : raw;
       await update(id, {
         lastAliveAt: Math.floor(Date.now() / 1000),

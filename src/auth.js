@@ -18,7 +18,6 @@ import {
   ENDPOINTS,
   buildAuthorizeUrl,
   desktopHeaders,
-  isIamToken,
   normalizeDeviceProfile,
   parseUserInfo,
   qrContentOf,
@@ -203,15 +202,13 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
         lastRefreshAt: Math.floor(Date.now() / 1000),
         lastError: '',
         grantedDesktop: false,
-        iam: isIamToken(accessToken),
+        iam: refreshToken === '',
       });
 
       // 绑定可信设备 + 领桌面登录积分：都失败也不阻断登录。
-      if (!isIamToken(accessToken)) {
-        await pool.bindDevice(account.id).catch((error) => {
-          logger?.warn?.(`dsh-raccoon: 绑定可信设备失败（忽略）${error?.message ?? error}`);
-        });
-      }
+      await pool.bindDevice(account.id).catch((error) => {
+        logger?.warn?.(`dsh-raccoon: 绑定可信设备失败（忽略）${error?.message ?? error}`);
+      });
       await pool.grantDesktopPoints(account.id).catch(() => null);
       await pool.fetchBalance(account.id).catch(() => null);
 
@@ -403,11 +400,9 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
       lastRefreshAt: Math.floor(Date.now() / 1000),
       lastError: '',
       grantedDesktop: false,
-      iam: isIamToken(accessToken),
+      iam: refreshToken === '',
     });
-    if (!isIamToken(accessToken)) {
-      await pool.bindDevice(account.id).catch(() => undefined);
-    }
+    await pool.bindDevice(account.id).catch(() => undefined);
     await pool.grantDesktopPoints(account.id).catch(() => null);
     await pool.fetchBalance(account.id).catch(() => null);
     return pool.views().find((view) => view.id === account.id) ?? null;

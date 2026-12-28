@@ -73,7 +73,11 @@ DSH 会话
 每轮结果落到账号记录的 `lastAliveAt / lastAliveOk / lastAliveMessage`，面板显示「上次保活 · 成功/失败 · 失败原因」，
 并提供「立即保活」（`POST /plugins/dsh-raccoon/keepalive/run`）。
 
-IAM 令牌（`iam_` 前缀或 JWT `iss` 以 `/iam` 结尾）无法刷新 —— 保活只做心跳与验活，失效时提示「登录已失效（IAM 令牌无法自动续期，请重新登录）」。
+**能否续期只看「有没有 `refresh_token`」，不看令牌的 `iss`。** 实测官方现在连个人号也签
+`iss=xiaohuanxiong.com/iam`（`sub=pu-…`、`registration_type=sms`、`orgs=[]`），所以旧的
+「iss 带 /iam = 企业令牌不可刷新」判据是错的；workbuddy2api 导出时正是按那个判据把 refresh_token 丢了。
+本插件按 `refreshToken === ''` 判定不可续期，提示「这份凭证没有 refresh_token，无法自动续期，请重新登录」；
+用网页授权/扫码重新登录拿到带 refresh_token 的令牌对后，保活即可长期续下去。
 
 实测（2026-12-28，两个 IAM 号）：`keepAliveAll` 2/2 成功，步进 `heartbeat+verify`。
 

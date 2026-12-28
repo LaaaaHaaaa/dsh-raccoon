@@ -171,12 +171,21 @@ await t('令牌快到期才刷新，且同一账号并发只打一次', async ()
   await pool.remove('r1');
 });
 
-await t('IAM 令牌永不自动刷新', async () => {
+await t('没有 refresh_token 的凭证永不自动刷新（iss 是不是 /iam 都不看）', async () => {
   const { pool } = makePool();
   const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 60, iss: 'https://x/iam' })).toString('base64url');
-  await pool.upsert(makeAccount({ id: 'iam-1', accessToken: `h.${payload}.s`, expiresAt: Math.floor(Date.now() / 1000) + 60 }));
+  await pool.upsert(makeAccount({ id: 'iam-1', uid: 'iam-1', accessToken: `h.${payload}.s`, refreshToken: '', expiresAt: Math.floor(Date.now() / 1000) + 60 }));
   assert.equal(pool.needsRefresh(pool.get('iam-1')), false);
+  assert.equal(pool.views().find((v) => v.id === 'iam-1').iam, true, '没有 RT 才标记为不可续期');
   await pool.remove('iam-1');
+});
+
+await t('iss 含 /iam 但带 refresh_token 的凭证仍可刷新', async () => {
+  const { pool } = makePool();
+  const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 60, iss: 'https://x/iam' })).toString('base64url');
+  await pool.upsert(makeAccount({ id: 'iam-2', uid: 'iam-2', accessToken: `h.${payload}.s`, refreshToken: 'rt-ok', expiresAt: Math.floor(Date.now() / 1000) + 60 }));
+  assert.equal(pool.needsRefresh(pool.get('iam-2')), true, '有 RT 就按到期余量刷新');
+  await pool.remove('iam-2');
 });
 
 await t('acquire 没账号时给出可执行的登录提示', async () => {
