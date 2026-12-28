@@ -5,6 +5,7 @@
  * `~/.dsh/raccoon-accounts.json`（0600）。凭据只在 Host 侧使用，面板只看到脱敏视图。
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,7 @@ import {
   ENDPOINTS,
   desktopHeaders,
   normalizeDeviceProfile,
+  mobileGrantHeaders,
   parseUserInfo,
   tokenExpiry,
   trustedDeviceHeaders,
@@ -822,6 +824,94 @@ export function createAccountPool({
     return { ok: true, path: probe.path, account: toAccountView(account) };
   }
 
+  /**
+   * 真正去领每日签到积分：
+   *   prepare 拿 claim_token → claim（带 captcha_param）。
+   * 官方这一步要过阿里云滑块验证码；拿不到验证码时返回 need-captcha，不假装成功。
+   */
+  async function claimDaily(id, captchaParam = '') {
+    await load();
+    const account = get(id);
+    if (account === undefined) throw new UpstreamError('账号不存在', { code: UPSTREAM_CODE.INVALID_REQUEST });
+    const cfg = getConfig();
+    const headers = { ...desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }), accept: 'application/json', 'x-raccoon-language': 'zh-CN' };
+    const prepare = await upstream.json(ENDPOINTS.dailyClaimPrepare, {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: {},
+      timeoutMs: cfg.timeouts.catalogMs,
+      secrets: [account.accessToken],
+    });
+    const token = String(prepare?.data?.claim_token ?? '').trim();
+    if (token === '') {
+      return { id, status: 'unavailable', message: '今天没有可领的签到积分', points: 0 };
+    }
+    const points = Number(prepare?.data?.points ?? 0);
+    // 官方这一步必须带阿里云验证码产出的 captcha_param；空值直接判「需要验证码」，
+    // 不去打上游（空体会被 100000 拒掉，报错文案反而误导）。
+    if (String(captchaParam).trim() === '') {
+      return { id, status: 'need-captcha', message: `需过阿里云滑块验证码才能领（${points} 分），请到官网领取；或把验证码参数传进来`, points };
+    }
+    try {
+      const claimed = await upstream.json(ENDPOINTS.dailyClaim, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: { claim_token: token, captcha_param: captchaParam },
+        timeoutMs: cfg.timeouts.catalogMs,
+        secrets: [account.accessToken],
+      });
+      const granted = Number(claimed?.data?.granted_points ?? points);
+      await fetchBalance(id).catch(() => null);
+      return { id, status: 'claimed', message: `已领取 ${granted} 分`, points: granted };
+    } catch (error) {
+      const biz = Number(error?.bizCode ?? error?.cause?.bizCode ?? NaN);
+      const text = String(error?.message ?? error);
+      if (biz === 1000201 || /captcha/i.test(text)) {
+        return { id, status: 'need-captcha', message: '官方要过阿里云滑块验证码，纯接口领不了；请到官网领取', points };
+      }
+      if (biz === 1000204 || /already|已领/i.test(text)) {
+        return { id, status: 'already', message: '今天已经领过', points: 0 };
+      }
+      return { id, status: 'error', message: redact(text, [account.accessToken]), points: 0 };
+    }
+  }
+
+  /**
+   * 把「能自动完成的登录类任务」都跑一遍（都幂等）：
+   * 桌面端登录积分、移动端登录积分；顺带刷新签到资格。
+   */
+  async function runAutoTasks(id) {
+    const account = get(id);
+    if (account === undefined) return { id, ok: false, message: '账号不存在' };
+    const steps = [];
+    try {
+      const qualification = await checkinStatus(id).catch(() => null);
+      if (qualification !== null) steps.push(`签到资格:${qualification.status}`);
+    } catch { /* 忽略 */ }
+    try {
+      const desktop = await grantDesktopPoints(id);
+      steps.push(`桌面登录奖励:${desktop?.ok === true ? (desktop.points ? `+${desktop.points}` : '已领') : '未确认'}`);
+    } catch { steps.push('桌面登录奖励:失败'); }
+    const cfg = getConfig();
+    try {
+      const payload = await upstream.json(ENDPOINTS.mobileGrant, {
+        method: 'POST',
+        headers: mobileGrantHeaders(account.device, account.accessToken, account.orgCode, crypto.randomUUID()),
+        body: {},
+        timeoutMs: cfg.timeouts.catalogMs,
+        secrets: [account.accessToken],
+      });
+      const points = Number(payload?.data?.points ?? 0);
+      steps.push(`移动端登录奖励:${points > 0 ? `+${points}` : '已领'}`);
+    } catch (error) {
+      const biz = Number(error?.bizCode ?? NaN);
+      steps.push(`移动端登录奖励:${biz === 1000204 || /already/i.test(String(error?.message)) ? '已领' : '未确认'}`);
+    }
+    const daily = await claimDaily(id).catch((error) => ({ status: 'error', message: String(error?.message ?? error) }));
+    steps.push(`每日签到:${daily.status}`);
+    return { id, ok: true, daily, steps };
+  }
+
   /** 读每日签到状态（官方 setting_info 里的 daily_point_claim）。 */
   async function checkinStatus(id) {
     const account = id === undefined ? await acquire() : get(id);
@@ -989,6 +1079,8 @@ export function createAccountPool({
     writeBackDesktop,
     probeDesktop,
     checkinStatus,
+    claimDaily,
+    runAutoTasks,
     fetchBills,
     fetchTasks,
     exportAccounts,

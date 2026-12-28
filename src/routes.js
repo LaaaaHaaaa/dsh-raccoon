@@ -297,6 +297,26 @@ export function createRaccoonRoutesHandler(deps) {
         sendJson(res, 200, { ok: true, pool: pool.setPool(patch) });
         return true;
       }
+      if (method === 'POST' && sub === '/tasks/run') {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids) && body.ids.length > 0 ? body.ids.map(String) : pool.list().filter((a) => !a.disabled).map((a) => a.id);
+        const results = [];
+        for (const id of ids) {
+          results.push(await pool.runAutoTasks(id).catch((error) => ({ id, ok: false, message: redact(error?.message ?? String(error)) })));
+        }
+        sendJson(res, 200, { results });
+        return true;
+      }
+      if (method === 'POST' && sub === '/tasks/claim-daily') {
+        const body = await readJsonBody(req);
+        const results = [];
+        const ids = Array.isArray(body.ids) && body.ids.length > 0 ? body.ids.map(String) : pool.list().filter((a) => !a.disabled).map((a) => a.id);
+        for (const id of ids) {
+          results.push(await pool.claimDaily(id, String(body.captchaParam ?? '')).catch((error) => ({ id, status: 'error', message: redact(error?.message ?? String(error)) })));
+        }
+        sendJson(res, 200, { results });
+        return true;
+      }
       if (method === 'GET' && sub === '/activities') {
         const id = queryOf(req.url).get('accountId') ?? undefined;
         const [tasks, checkin] = await Promise.all([
@@ -415,6 +435,15 @@ export function createRaccoonRoutesHandler(deps) {
             } catch (error) {
               sendJson(res, 409, { ok: false, message: redact(error?.message ?? String(error)) });
             }
+            return true;
+          }
+          case 'claim-daily': {
+            const body = await readJsonBody(req).catch(() => ({}));
+            sendJson(res, 200, await pool.claimDaily(id, String(body.captchaParam ?? '')));
+            return true;
+          }
+          case 'run-tasks': {
+            sendJson(res, 200, await pool.runAutoTasks(id));
             return true;
           }
           case 'checkin': {

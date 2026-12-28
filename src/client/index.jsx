@@ -1009,6 +1009,7 @@ function ActivitiesTab({ state, reload }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [taskReport, setTaskReport] = useState([]);
   const allClaimed = (data?.tasks?.newUserTasks ?? []).every((task) => task.status === 'completed');
   const load = useCallback(async () => {
     setBusy(true);
@@ -1022,6 +1023,27 @@ function ActivitiesTab({ state, reload }) {
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
+
+  const runTasks = useCallback(async () => {
+    setBusy(true);
+    try {
+      const out = await api('/tasks/run', { method: 'POST', body: {} });
+      const rows = (out.results ?? []).map((row) => {
+        const account = (state?.accounts ?? []).find((a) => a.id === row.id);
+        const daily = row.daily?.status === 'claimed' ? '签到已领'
+          : row.daily?.status === 'need-captcha' ? '签到需验证码'
+            : row.daily?.status ?? '';
+        return { id: row.id, name: account?.name, text: `${(row.steps ?? []).join(' · ')}${daily ? ` · ${daily}` : ''}` };
+      });
+      setTaskReport(rows);
+      await load();
+      await reload();
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [state, load, reload]);
 
   const TASK_LABEL = { register_pack: '注册礼包', desktop_login: '桌面端登录', mobile_login: '移动端登录' };
   const checkin = data?.checkin;
@@ -1044,6 +1066,30 @@ function ActivitiesTab({ state, reload }) {
             </Button>
           )}
         />
+        <SettingsRow
+          title="一键完成任务"
+          sub
+          description="幂等跑一遍：桌面端登录奖励、移动端登录奖励、刷新签到资格，并尝试领每日签到（要过阿里云验证码，接口领不了会标出来）。"
+          control={(
+            <Button size="sm" variant="primary" loading={busy} onClick={() => { void runTasks(); }}>
+              一键完成
+            </Button>
+          )}
+        />
+        {taskReport.length > 0 ? (
+          <SettingsRow
+            title="任务结果"
+            sub
+            layout="block"
+            control={(
+              <Stack gap="0.3rem">
+                {taskReport.map((row) => (
+                  <KeyValueRow key={row.id} label={row.name || row.id} value={row.text} />
+                ))}
+              </Stack>
+            )}
+          />
+        ) : null}
         <SettingsRow
           title="新手任务"
           sub

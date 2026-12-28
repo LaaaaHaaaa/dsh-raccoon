@@ -27,6 +27,8 @@ export const ENDPOINTS = Object.freeze({
   settingInfo: '/api/web/office/v3/setting_info',
   bills: '/api/web/points/v2/bills',
   tasks: '/api/web/points/v1/tasks',
+  dailyClaimPrepare: '/api/web/points/v2/daily-claim/prepare',
+  dailyClaim: '/api/web/points/v2/daily-claim',
   balance: '/api/web/points/v1/balance',
   chatCompletions: '/api/web/llm/v2/chat/completions',
 });

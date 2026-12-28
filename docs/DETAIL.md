@@ -81,6 +81,18 @@ DSH 会话
 
 实测（2026-12-28，两个 IAM 号）：`keepAliveAll` 2/2 成功，步进 `heartbeat+verify`。
 
+## 任务与签到领取
+
+| 步骤 | 接口 | 实测 |
+| --- | --- | --- |
+| 领签到资格 | `POST /api/web/points/v2/daily-claim/prepare` | 200，返回 `claim_token` / `points(300)` / `business_date` |
+| 领取 | `POST /api/web/points/v2/daily-claim`，body `{claim_token, captcha_param}` | 空 captcha → `100000 request_body_error`；`{}` → `1000201 captcha_invalid`（移动端通道同样） |
+| 桌面登录奖励 | `POST /api/web/desktop/v1/login/points/grant` | 幂等，已领时返回成功 |
+| 移动端登录奖励 | `POST /api/web/mobile/v1/login/points/grant` | 幂等，已领时返回成功 |
+
+结论：**每日签到必须过阿里云滑块验证码**（captcha_param 由 `initAliyunCaptcha` 回调产出，绑浏览器会话），
+纯接口无法自动完成；登录类奖励可以自动完成。任务中心把每项结果如实回报，不把失败伪装成成功。
+
 ## 活动与签到接口
 
 | 用途 | 接口 |

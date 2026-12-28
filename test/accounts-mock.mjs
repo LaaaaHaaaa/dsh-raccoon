@@ -407,6 +407,47 @@ await t('桌面端账号刷新后写回 auth.json（保键序、保未知字段�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+await t('每日签到：prepare+claim 成功 / 需验证码 / 无可领', async () => {
+  const mk = (claimResult) => makeUpstream({ jsonHandler: (path) => {
+    if (path.includes('daily-claim/prepare')) return { code: 0, data: { claim_token: 'tok-1', points: 300, business_date: '2026-12-28' } };
+    if (path.includes('daily-claim')) {
+      if (claimResult === 'ok') return { code: 0, data: { status: 'claimed', granted_points: 300, available_points: 900 } };
+      if (claimResult === 'captcha') return { code: 1000201, message: 'captcha_invalid' };
+      if (claimResult === 'already') return { code: 1000204, message: 'already claimed' };
+    }
+    if (path.includes('points/v1/balance')) return { code: 0, data: { available_points: 900 } };
+    return { code: 0, data: {} };
+  } });
+  for (const [mode, expect] of [['ok', 'claimed'], ['captcha', 'need-captcha'], ['already', 'already']]) {
+    const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream: mk(mode), getConfig: () => cfg, logger: null, ...paths() });
+    await pool.upsert(makeAccount({ id: `cd-${mode}`, uid: `cd-${mode}` }));
+    const out = await pool.claimDaily(`cd-${mode}`, mode === 'captcha' ? '' : 'captcha-ok-token');
+    assert.equal(out.status, expect, `${mode} → ${JSON.stringify(out)}`);
+    if (mode === 'ok') assert.equal(out.points, 300);
+    if (mode === 'captcha') assert.match(out.message, /验证码/u);
+    if (mode === 'ok') assert.equal(out.points, 300);
+  }
+});
+
+await t('一键任务：桌面/移动奖励 + 签到状态都进报告', async () => {
+  const upstream = makeUpstream({ jsonHandler: (path) => {
+    if (path.includes('setting_info')) return { code: 0, data: { daily_point_claim: { enabled: true, status: 'claimable', points: 300 } } };
+    if (path.includes('daily-claim/prepare')) return { code: 0, data: { claim_token: 't', points: 300 } };
+    if (path.includes('daily-claim')) return { code: 1000201, message: 'captcha_invalid' };
+    if (path.includes('desktop/v1/login/points/grant')) return { code: 0, data: { points: 3000 } };
+    if (path.includes('mobile/v1/login/points/grant')) return { code: 0, data: { points: 3000 } };
+    return { code: 0, data: {} };
+  } });
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  await pool.upsert(makeAccount({ id: 'rt-1', uid: 'rt-1' }));
+  const out = await pool.runAutoTasks('rt-1');
+  assert.equal(out.ok, true);
+  const text = out.steps.join('|');
+  assert.match(text, /桌面登录奖励/u);
+  assert.match(text, /移动端登录奖励:\+3000/u);
+  assert.match(text, /每日签到:need-captcha/u);
+});
+
 if (fail.length > 0) {
   console.error(`accounts-mock: ${fail.length} 项失败`);
   process.exit(1);
