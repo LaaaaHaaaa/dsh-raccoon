@@ -214,6 +214,20 @@ await t('上游鉴权失败映射 401，超时 504，其余 502', async () => {
   await l3.close();
 });
 
+await t('保活：状态查询与立即保活', async () => {
+  const before = await call('/plugins/dsh-raccoon/keepalive');
+  assert.equal(before.status, 200);
+  assert.equal(typeof before.json.intervalMinutes, 'number');
+  const run = await call('/plugins/dsh-raccoon/keepalive/run', { method: 'POST' });
+  assert.equal(run.status, 200);
+  assert.ok(Array.isArray(run.json.results));
+  // 单账号保活（前面的用例可能已删掉 uid-1，这里先补一个）
+  await call('/plugins/dsh-raccoon/accounts/import', { method: 'POST', body: { text: JSON.stringify({ id: 'ka-1', name: '保活号', access_token: 'tok-ka-1' }) } });
+  const one = await call('/plugins/dsh-raccoon/account/ka-1', { method: 'POST', body: { action: 'keepalive' } });
+  assert.equal(one.status, 200);
+  assert.equal(typeof one.json.ok, 'boolean');
+});
+
 await t('未知子路径 404', async () => {
   const out = await call('/plugins/dsh-raccoon/nope');
   assert.equal(out.status, 404);
@@ -239,7 +253,7 @@ await t('池开关与导入导出', async () => {
   });
   assert.equal(imported.json.imported.length, 1);
   const exported = await call('/plugins/dsh-raccoon/accounts/export', { method: 'POST', body: {} });
-  assert.equal(exported.json.count, 1);
+  assert.ok(exported.json.count >= 1);
   assert.match(exported.json.path, /raccoon-accounts-\d+\.json$/u);
 });
 

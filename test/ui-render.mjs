@@ -178,6 +178,8 @@ await t('账号页有池开关、账号卡片与导入导出，并请求过 /sta
   assert.match(text(), /账号池/u);
   assert.match(text(), /启用账号池自动选号/u);
   assert.match(text(), /从桌面端导入/u);
+  assert.match(text(), /令牌保活/u);
+  assert.match(text(), /立即保活/u);
   assert.match(text(), /小浣熊 A/u);
   assert.match(text(), /可用积分[\s\S]{0,80}4200/u);
 });

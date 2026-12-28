@@ -74,6 +74,9 @@ export function toAccountView(account) {
     lastRefreshAt: account.lastRefreshAt ?? 0,
     lastError: account.lastError || '',
     grantedDesktop: account.grantedDesktop === true,
+    lastAliveAt: account.lastAliveAt ?? 0,
+    lastAliveOk: account.lastAliveOk === true,
+    lastAliveMessage: account.lastAliveMessage || '',
     device: {
       deviceId: account.device?.deviceId ?? '',
       os: account.device?.os ?? '',
@@ -519,31 +522,149 @@ export function createAccountPool({
     }
   }
 
-  /** 后台保活：按间隔刷令牌 + 设备心跳。 */
-  function startKeepAlive() {
-    const tick = async () => {
-      const cfg = getConfig();
-      if (!cfg.enabled || cfg.accounts.keepAliveMinutes <= 0) return;
-      await load();
-      for (const account of accounts) {
-        if (account.disabled) continue;
-        try {
-          if (needsRefresh(account, cfg)) await refresh(account.id).catch(() => undefined);
-          await heartbeat(account.id);
-        } catch {
-          /* 单个账号失败不影响其它 */
+  /** 保活运行状态（面板展示用）。 */
+  const keepAliveState = {
+    running: false,
+    lastRunAt: 0,
+    lastResult: null,
+  };
+
+  /**
+   * 给单个账号做一次保活：
+   *  1. 非 IAM 且快到期 → 刷新令牌；
+   *  2. 设备心跳（维持可信设备）；
+   *  3. 用 user_info 验一次令牌是否真的还能用；401 时若有 refresh_token 再强制刷新一次。
+   * 任何一步失败都只记在这个账号上，不影响其它账号。
+   */
+  async function keepAliveOne(id) {
+    await load();
+    const account = get(id);
+    if (account === undefined) return { id, ok: false, message: '账号不存在' };
+    if (account.disabled) return { id, ok: false, message: '已停用' };
+    const cfg = getConfig();
+    const steps = [];
+    let refreshed = false;
+    try {
+      if (needsRefresh(account, cfg)) {
+        await refresh(id);
+        refreshed = true;
+        steps.push('refresh');
+      }
+      await heartbeat(id);
+      steps.push('heartbeat');
+      // 验活：user_info 能过就说明令牌有效；401 时按需刷新一次。
+      try {
+        await syncUserInfo(id);
+        steps.push('verify');
+      } catch (error) {
+        const authProblem = error?.code === UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED || error?.code === UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID;
+        if (authProblem && !refreshed && !isIamToken(account.accessToken) && (account.refreshToken ?? '') !== '') {
+          await refresh(id, { force: true });
+          await syncUserInfo(id);
+          steps.push('refresh-after-401', 'verify');
+        } else {
+          throw error;
         }
       }
-    };
+      await update(id, {
+        lastAliveAt: Math.floor(Date.now() / 1000),
+        lastAliveOk: true,
+        lastAliveMessage: steps.join('+'),
+        lastError: '',
+      });
+      return { id, ok: true, message: steps.join('+') };
+    } catch (error) {
+      const raw = redact(error instanceof Error ? error.message : String(error), [account.accessToken, account.refreshToken]);
+      const authProblem = error?.code === UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED || error?.code === UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID;
+      // 令牌类失败给一句人话，面板直接显示这句；其它错误保留上游原文。
+      const message = authProblem
+        ? (isIamToken(account.accessToken) ? '登录已失效（IAM 令牌无法自动续期，请重新登录）' : '登录已失效，请重新登录')
+        : raw;
+      await update(id, {
+        lastAliveAt: Math.floor(Date.now() / 1000),
+        lastAliveOk: false,
+        lastAliveMessage: message,
+        lastError: message,
+      });
+      logger?.warn?.(`dsh-raccoon: 账号 ${account.name || account.id} 保活失败：${message}`);
+      return { id, ok: false, message };
+    }
+  }
+
+  /** 对所有账号做一轮保活，返回汇总。 */
+  async function keepAliveAll({ force = false } = {}) {
+    if (keepAliveState.running) return { skipped: true, ...keepAliveState.lastResult };
+    const cfg = getConfig();
+    if (!cfg.enabled) return { skipped: true, reason: '插件已停用' };
+    if (!force && cfg.accounts.keepAliveMinutes <= 0) return { skipped: true, reason: '保活间隔为 0' };
+    await load();
+    keepAliveState.running = true;
+    const results = [];
+    try {
+      for (const account of accounts) {
+        if (account.disabled) continue;
+        results.push(await keepAliveOne(account.id));
+      }
+      const summary = {
+        at: Math.floor(Date.now() / 1000),
+        total: results.length,
+        ok: results.filter((item) => item.ok).length,
+        failed: results.filter((item) => !item.ok).length,
+        results,
+      };
+      keepAliveState.lastRunAt = summary.at;
+      keepAliveState.lastResult = summary;
+      logger?.info?.(`dsh-raccoon: 令牌保活完成 ${summary.ok}/${summary.total}${summary.failed > 0 ? `（失败 ${summary.failed}）` : ''}`);
+      return summary;
+    } finally {
+      keepAliveState.running = false;
+    }
+  }
+
+  /**
+   * 后台保活：启动后立即跑一轮（不等到第一个间隔），之后按 keepAliveMinutes 周期跑。
+   * 间隔配成 0 只关周期任务，「立即保活」按钮仍然可用。
+   */
+  function startKeepAlive() {
     let timer = null;
+    let stopped = false;
+    const tick = async () => {
+      if (stopped) return;
+      try {
+        await keepAliveAll();
+      } catch (error) {
+        logger?.warn?.(`dsh-raccoon: 保活周期任务异常：${error?.message ?? error}`);
+      }
+    };
+    // 启动后给凭据加载留一点时间，再立刻保活一次。
+    const boot = setTimeout(() => void tick(), 8_000);
+    boot.unref?.();
     const schedule = () => {
-      const minutes = Math.max(1, getConfig().accounts.keepAliveMinutes);
-      timer = setInterval(() => void tick(), minutes * 60_000);
+      const minutes = getConfig().accounts.keepAliveMinutes;
+      if (minutes <= 0) return;
+      timer = setInterval(() => void tick(), Math.max(1, minutes) * 60_000);
       timer.unref?.();
     };
     schedule();
     return () => {
+      stopped = true;
+      clearTimeout(boot);
       if (timer !== null) clearInterval(timer);
+    };
+  }
+
+  /** 保活状态快照（面板展示）。 */
+  function keepAliveStatus() {
+    const cfg = getConfig();
+    const last = keepAliveState.lastResult;
+    return {
+      enabled: cfg.enabled && cfg.accounts.keepAliveMinutes > 0,
+      intervalMinutes: cfg.accounts.keepAliveMinutes,
+      running: keepAliveState.running,
+      lastRunAt: keepAliveState.lastRunAt,
+      lastOk: last?.ok ?? 0,
+      lastFailed: last?.failed ?? 0,
+      lastResults: last?.results ?? [],
     };
   }
 
@@ -794,6 +915,9 @@ export function createAccountPool({
     fetchBalance,
     grantDesktopPoints,
     startKeepAlive,
+    keepAliveOne,
+    keepAliveAll,
+    keepAliveStatus,
     /** 供 UI 展示：脱敏后的账号列表 */
     views: () => accounts.map(toAccountView),
     _filePath: fileStore.filePath,

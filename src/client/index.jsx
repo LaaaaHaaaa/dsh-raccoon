@@ -434,8 +434,13 @@ function AccountCard({ account, busy, onAction }) {
           {account.source ? <Tag tone="default">{account.source}</Tag> : null}
         </Row>
 
+        <Text size="xs" tone={account.lastAliveOk ? 'muted' : 'warn'}>
+          保活：{account.lastAliveAt ? `${formatTimeAgo(account.lastAliveAt * 1000)}${account.lastAliveOk ? '（成功）' : `（失败：${account.lastAliveMessage || '未知'}）`}` : '尚未保活'}
+        </Text>
+
         <Row gap="0.4rem" wrap>
           <Button size="sm" variant="ghost" loading={busy === 'quota'} onClick={() => onAction(account, 'quota')}>查积分</Button>
+          <Button size="sm" variant="ghost" loading={busy === 'keepalive'} onClick={() => onAction(account, 'keepalive')}>立即保活</Button>
           <Button size="sm" variant="ghost" loading={busy === 'checkin'} onClick={() => onAction(account, 'checkin')}>签到状态</Button>
           <Button size="sm" variant="ghost" loading={busy === 'bills'} onClick={() => onAction(account, 'bills')}>账单</Button>
           <Button size="sm" variant="ghost" loading={busy === 'refresh'} onClick={() => onAction(account, 'refresh')}>刷新令牌</Button>
@@ -459,7 +464,7 @@ function AccountCard({ account, busy, onAction }) {
   );
 }
 
-function AccountsTab({ state, error, loading, reload, busyAction, onAction, notice, onLoggedIn, onPool, onAdoptDesktop, onExport, onImport }) {
+function AccountsTab({ state, error, loading, reload, busyAction, onAction, notice, onLoggedIn, onPool, onKeepAlive, onAdoptDesktop, onExport, onImport }) {
   const accounts = state?.accounts ?? [];
   const totals = state?.totals ?? { points: 0, accounts: 0, usable: 0 };
   const [importOpen, setImportOpen] = useState(false);
@@ -478,6 +483,20 @@ function AccountsTab({ state, error, loading, reload, busyAction, onAction, noti
               onChange={(enabled) => onPool({ enabled })}
               aria-label="启用账号池自动选号"
             />
+          )}
+        />
+        <SettingsRow
+          title="令牌保活"
+          sub
+          description={state?.keepAlive === undefined
+            ? '尚未运行'
+            : `${state.keepAlive.enabled ? `每 ${state.keepAlive.intervalMinutes} 分钟` : '周期保活已关闭（可手动跑）'} · 上次 ${formatTimeAgo((state.keepAlive.lastRunAt ?? 0) * 1000)} · 成功 ${state.keepAlive.lastOk} / 失败 ${state.keepAlive.lastFailed}`}
+          note={state?.keepAlive?.lastFailed > 0 ? '有账号保活失败，见账号卡片上的原因或日志' : undefined}
+          noteTone="warn"
+          control={(
+            <Button size="sm" variant="subtle" loading={busyAction === '__keepalive'} onClick={() => onKeepAlive()}>
+              立即保活
+            </Button>
           )}
         />
         <SettingsRow
@@ -1113,6 +1132,19 @@ function RaccoonSettingsPage(props) {
     await reload({ force: true });
   }, [reload]);
 
+  const onKeepAlive = useCallback(async () => {
+    setBusyAction('__keepalive');
+    try {
+      const out = await api('/keepalive/run', { method: 'POST' });
+      setNotice({ kind: out.failed > 0 ? 'warn' : 'ok', text: `保活完成：成功 ${out.ok}/${out.total}${out.failed > 0 ? `，失败 ${out.failed}` : ''}` });
+      await reload();
+    } catch (e) {
+      setNotice({ kind: 'error', text: `保活失败：${errText(e)}` });
+    } finally {
+      setBusyAction('');
+    }
+  }, [reload]);
+
   const onPool = useCallback(async (patch) => {
     try {
       await api('/pool', { method: 'POST', body: patch });
@@ -1183,6 +1215,7 @@ function RaccoonSettingsPage(props) {
                 notice={notice}
                 onLoggedIn={onLoggedIn}
                 onPool={onPool}
+                onKeepAlive={onKeepAlive}
                 onAdoptDesktop={onAdoptDesktop}
                 onExport={onExport}
                 onImport={onImport}

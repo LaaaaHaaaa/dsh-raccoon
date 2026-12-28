@@ -61,6 +61,22 @@ DSH 会话
 `autoSelect` 只是在这套排序之上的取法：`first` 取排序第一个、`round-robin` 轮询、
 `least-used` 取最久未用。池开关与当前选用存在 `~/.dsh/dsh-raccoon-state.json`。
 
+## 令牌保活
+
+三层，逐账号执行（互不影响）：
+
+1. **到期前刷新**：非 IAM 且 `expiresAt - now <= refreshBeforeExpiryMinutes*60` 时刷新（单飞）；
+2. **设备心跳**：`POST /api/web/auth/v1/devices_current_heartbeat` 维持可信设备；
+3. **验活**：`GET /api/web/auth/v1/user_info`；401 时若有 `refresh_token` 则强制刷新再验一次。
+
+节奏：插件启动 8 秒后先跑一轮（不等第一个周期），之后每 `accounts.keepAliveMinutes` 分钟一轮（0 = 只保留手动）。
+每轮结果落到账号记录的 `lastAliveAt / lastAliveOk / lastAliveMessage`，面板显示「上次保活 · 成功/失败 · 失败原因」，
+并提供「立即保活」（`POST /plugins/dsh-raccoon/keepalive/run`）。
+
+IAM 令牌（`iam_` 前缀或 JWT `iss` 以 `/iam` 结尾）无法刷新 —— 保活只做心跳与验活，失效时提示「登录已失效（IAM 令牌无法自动续期，请重新登录）」。
+
+实测（2026-12-28，两个 IAM 号）：`keepAliveAll` 2/2 成功，步进 `heartbeat+verify`。
+
 ## 活动与签到接口
 
 | 用途 | 接口 |

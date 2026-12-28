@@ -7,7 +7,7 @@ import path from 'node:path';
 
 const { readRaccoonConfig } = await import('../src/config.js');
 const accountsMod = await import('../src/accounts.js');
-const { makeUpstream, makeAccount } = await import('./_env.mjs');
+const { makeUpstream, makeAccount, UpstreamError } = await import('./_env.mjs');
 
 const fail = [];
 const t = async (name, fn) => {
@@ -279,6 +279,75 @@ await t('本机文件 → 凭据库一次性迁移', async () => {
   assert.equal(pool.list().length, 1);
   assert.equal(pool.get('mig-1').name, '待迁移');
   assert.ok(store.has('dsh-raccoon/pool'), '应写进凭据库');
+});
+
+
+await t('保活：心跳 + 验活，成功后写入 lastAlive', async () => {
+  const upstream = makeUpstream({ jsonHandler: (path) => {
+    if (path.includes('user_info')) return { code: 0, data: { id: 'ka-1', name: '保活号' } };
+    return { code: 0, data: {} };
+  } });
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  await pool.upsert(makeAccount({ id: 'ka-1', uid: 'ka-1' }));
+  const out = await pool.keepAliveOne('ka-1');
+  assert.equal(out.ok, true);
+  assert.match(out.message, /heartbeat/u);
+  assert.match(out.message, /verify/u);
+  assert.equal(pool.get('ka-1').lastAliveOk, true);
+  assert.ok(pool.get('ka-1').lastAliveAt > 0);
+});
+
+await t('保活：令牌失效且无 refresh 时记为失败并给出原因', async () => {
+  const upstream = makeUpstream({ jsonHandler: (path) => {
+    if (path.includes('user_info')) throw new UpstreamError('authorization_verify_error', { code: 'ACCOUNT_TOKEN_INVALID', status: 401 });
+    return { code: 0, data: {} };
+  } });
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  await pool.upsert(makeAccount({ id: 'ka-2', uid: 'ka-2', refreshToken: '' }));
+  const out = await pool.keepAliveOne('ka-2');
+  assert.equal(out.ok, false);
+  assert.match(out.message, /登录|令牌/u);
+  assert.equal(pool.get('ka-2').lastAliveOk, false);
+  assert.match(pool.get('ka-2').lastError, /登录|令牌/u);
+});
+
+await t('保活：401 且有 refresh 时自动刷新后重试', async () => {
+  let userInfoCalls = 0;
+  const upstream = makeUpstream({ jsonHandler: (path) => {
+    if (path.includes('user_info')) {
+      userInfoCalls += 1;
+      if (userInfoCalls === 1) throw new UpstreamError('verify failed', { code: 'ACCOUNT_TOKEN_INVALID', status: 401 });
+      return { code: 0, data: { id: 'ka-3', name: '刷新后可用' } };
+    }
+    if (path.includes('/auth/v1/refresh')) {
+      const exp = Math.floor(Date.now() / 1000) + 86400;
+      const token = `h.${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.s`;
+      return { code: 0, data: { access_token: token, refresh_token: 'rt-3' } };
+    }
+    return { code: 0, data: {} };
+  } });
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  await pool.upsert(makeAccount({ id: 'ka-3', uid: 'ka-3' }));
+  const out = await pool.keepAliveOne('ka-3');
+  assert.equal(out.ok, true);
+  assert.match(out.message, /refresh-after-401/u);
+});
+
+await t('保活全量：汇总成功与失败，状态可读', async () => {
+  const upstream = makeUpstream({ jsonHandler: (path) => {
+    if (path.includes('user_info')) return { code: 0, data: { id: 'all-1', name: 'A' } };
+    return { code: 0, data: {} };
+  } });
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  await pool.upsert(makeAccount({ id: 'all-1', uid: 'all-1' }));
+  await pool.upsert(makeAccount({ id: 'all-2', uid: 'all-2', disabled: true }));
+  const out = await pool.keepAliveAll({ force: true });
+  assert.equal(out.total, 1, '停用账号不参与');
+  assert.equal(out.ok, 1);
+  const status = pool.keepAliveStatus();
+  assert.equal(status.lastRunAt, out.at);
+  assert.equal(status.lastOk, 1);
+  assert.equal(status.enabled, true);
 });
 
 if (fail.length > 0) {

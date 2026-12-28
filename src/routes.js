@@ -169,6 +169,7 @@ export function createRaccoonRoutesHandler(deps) {
       })),
       totals,
       pool: pool.readState(),
+      keepAlive: pool.keepAliveStatus(),
       quotaPill: cfg.enabled && cfg.panel.showQuotaPill,
       lowPointsThreshold: cfg.panel.lowPointsThreshold,
       autoSelect: cfg.accounts.autoSelect,
@@ -273,6 +274,14 @@ export function createRaccoonRoutesHandler(deps) {
         sendJson(res, 200, { results });
         return true;
       }
+      if (method === 'GET' && sub === '/keepalive') {
+        sendJson(res, 200, pool.keepAliveStatus());
+        return true;
+      }
+      if (method === 'POST' && sub === '/keepalive/run') {
+        sendJson(res, 200, await pool.keepAliveAll({ force: true }));
+        return true;
+      }
       if (method === 'POST' && sub === '/pool') {
         const body = await readJsonBody(req);
         const patch = {};
@@ -322,6 +331,10 @@ export function createRaccoonRoutesHandler(deps) {
             await pool.refresh(id, { force: true });
             await pool.syncUserInfo(id).catch(() => undefined);
             sendJson(res, 200, { ok: true, account: pool.views().find((view) => view.id === id) ?? null });
+            return true;
+          }
+          case 'keepalive': {
+            sendJson(res, 200, await pool.keepAliveOne(id));
             return true;
           }
           case 'heartbeat': {
