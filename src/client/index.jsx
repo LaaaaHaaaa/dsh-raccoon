@@ -391,7 +391,7 @@ function LoginSection({ state, onLoggedIn }) {
   );
 }
 
-function AccountCard({ account, busy, onAction }) {
+function AccountCard({ account, busy, onAction, state }) {
   const status = accountStatus(account);
   const balance = account.quota?.balance;
   const packages = account.quota?.packages ?? [];
@@ -403,6 +403,7 @@ function AccountCard({ account, busy, onAction }) {
             <Text weight="semibold" truncate>{account.name || account.uid || account.id}</Text>
             <Tag tone={status.tone}>{status.label}</Tag>
             {account.orgCode ? <Tag>企业 {account.orgCode}</Tag> : null}
+            {state?.pool?.selectedId === account.id ? <Tag tone="brand">当前选用</Tag> : null}
             {account.iam ? <Tag tone="warn">IAM</Tag> : null}
           </Row>
           <Text size="xs" mono truncate>{account.uid || account.id}</Text>
@@ -434,11 +435,19 @@ function AccountCard({ account, busy, onAction }) {
           {account.source ? <Tag tone="default">{account.source}</Tag> : null}
         </Row>
 
+        {account.lastProbe ? (
+          <Text size="xs" tone={account.lastProbe.outcome === 'ok' ? 'muted' : 'warn'}>
+            测试：{account.lastProbe.outcome === 'ok' ? `可用（${account.lastProbe.latencyMs ?? 0}ms）` : `${account.lastProbe.outcome} · ${account.lastProbe.message}`}
+          </Text>
+        ) : null}
+
         <Text size="xs" tone={account.lastAliveOk ? 'muted' : 'warn'}>
           保活：{account.lastAliveAt ? `${formatTimeAgo(account.lastAliveAt * 1000)}${account.lastAliveOk ? '（成功）' : `（失败：${account.lastAliveMessage || '未知'}）`}` : '尚未保活'}
         </Text>
 
         <Row gap="0.4rem" wrap>
+          <Button size="sm" variant="ghost" loading={busy === 'test'} onClick={() => onAction(account, 'test')}>测试</Button>
+          <Button size="sm" variant="ghost" loading={busy === 'select'} onClick={() => onAction(account, 'select')}>设为当前选用</Button>
           <Button size="sm" variant="ghost" loading={busy === 'quota'} onClick={() => onAction(account, 'quota')}>查积分</Button>
           <Button size="sm" variant="ghost" loading={busy === 'keepalive'} onClick={() => onAction(account, 'keepalive')}>立即保活</Button>
           <Button size="sm" variant="ghost" loading={busy === 'checkin'} onClick={() => onAction(account, 'checkin')}>签到状态</Button>
@@ -464,7 +473,7 @@ function AccountCard({ account, busy, onAction }) {
   );
 }
 
-function AccountsTab({ state, error, loading, reload, busyAction, onAction, notice, onLoggedIn, onPool, onKeepAlive, onAdoptDesktop, onExport, onImport }) {
+function AccountsTab({ state, error, loading, reload, busyAction, onAction, notice, onLoggedIn, onPool, onKeepAlive, onBatchCheckin, onAdoptDesktop, onExport, onImport }) {
   const accounts = state?.accounts ?? [];
   const totals = state?.totals ?? { points: 0, accounts: 0, usable: 0 };
   const [importOpen, setImportOpen] = useState(false);
@@ -510,6 +519,9 @@ function AccountsTab({ state, error, loading, reload, busyAction, onAction, noti
               </Button>
               <Button size="sm" variant="subtle" loading={busyAction === '__export'} onClick={() => onExport()}>
                 导出
+              </Button>
+              <Button size="sm" variant="subtle" loading={busyAction === '__checkin'} onClick={() => onBatchCheckin()}>
+                批量签到
               </Button>
               <Button size="sm" variant="subtle" onClick={() => setImportOpen((open) => !open)}>
                 {importOpen ? '收起导入' : '导入账号'}
@@ -565,7 +577,7 @@ function AccountsTab({ state, error, loading, reload, busyAction, onAction, noti
       {accounts.length > 0 ? (
         <Grid gap="0.75rem" minColumn="22rem">
           {accounts.map((account) => (
-            <AccountCard key={account.id} account={account} busy={busyAction} onAction={onAction} />
+            <AccountCard key={account.id} account={account} busy={busyAction} onAction={onAction} state={state} />
           ))}
         </Grid>
       ) : null}
@@ -587,13 +599,16 @@ function ModelsTab({ settings, state, reload, loading }) {
     if ((model.efforts ?? []).length > 0) tags.push({ label: '思考', tone: 'brand' });
     if (model.supportsToolCall) tags.push({ label: '工具', tone: 'default' });
     if (model.visible === false) tags.push({ label: '内部', tone: 'warn' });
+    if (model.promotionNote) tags.push({ label: model.promotionNote, tone: 'ok' });
+    else if (model.billingStatus === 'limited_free') tags.push({ label: '限免', tone: 'ok' });
+    if (typeof model.multiplier === 'number') tags.push({ label: `x${model.multiplier}`, tone: 'default' });
     return {
       id: model.id,
       name: model.name || model.id,
       group: '小浣熊',
       description: model.description || undefined,
       tags,
-      meta: `${Math.round((model.contextWindow ?? 0) / 1000)}k${(model.efforts ?? []).length ? ` · ${model.efforts.join('/')}` : ''}`,
+      meta: `${Math.round((model.contextWindow ?? 0) / 1000)}k${(model.efforts ?? []).length ? ` · ${model.efforts.join('/')}` : ''}${typeof model.effectiveMultiplier === 'number' && model.effectiveMultiplier === 0 ? ' · 当前免费' : ''}`,
     };
   }), [models]);
 
@@ -622,7 +637,7 @@ function ModelsTab({ settings, state, reload, loading }) {
         <SettingsRow
           title="图片输入"
           sub
-          description="auto 跟随目录能力；官方首期拒绝图片时选「关闭」，DSH 会自己把图转成占位文本。"
+          description="auto 跟随目录（tags 含 vision 的模型才发图）；关闭后 DSH 会自己把图转成占位文本。"
           busy={settings.isPending('images')}
           control={(
             <SegmentedControl
@@ -1083,6 +1098,26 @@ function ActivitiesTab({ state, reload }) {
           )}
         />
         <SettingsRow
+          title="本次会用的账号"
+          sub
+          description={state?.effective?.reason ?? '—'}
+          control={<Text size="sm" mono>{state?.effective?.id ?? '无'}</Text>}
+        />
+        <SettingsRow
+          title="最近一次自动换号"
+          sub
+          description={state?.lastFailover
+            ? `${state.lastFailover.reason}（${formatTimeAgo((state.lastFailover.at ?? 0) * 1000)}）`
+            : '还没有发生过换号'}
+          control={<Text size="sm" mono>{state?.lastFailover ? `${state.lastFailover.fromId} → ${state.lastFailover.toId}` : '—'}</Text>}
+        />
+        <SettingsRow
+          title="桌面端凭据"
+          sub
+          description={state?.desktop?.detected ? `已探测到 ${state.desktop.path}` : (state?.desktop?.reason ?? '未探测到')}
+          control={<Text size="sm" mono>{state?.version ? `v${state.version}` : '—'}</Text>}
+        />
+        <SettingsRow
           title="最近同步"
           sub
           description={formatTimeAgo(state?.lastSyncAt)}
@@ -1113,9 +1148,16 @@ function RaccoonSettingsPage(props) {
     setBusyAction(action === 'enable' || action === 'disable' ? 'toggle' : action);
     setNotice(null);
     try {
+      if (action === 'select') {
+        await api('/pool', { method: 'POST', body: { selectedId: account.id, enabled: false } });
+        setNotice({ kind: 'ok', text: `已把 ${account.name || account.uid} 设为当前选用（账号池已关闭）` });
+        await reload();
+        setBusyAction('');
+        return;
+      }
       await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action } });
       const label = {
-        quota: '查积分', refresh: '刷新令牌', heartbeat: '设备心跳', models: '刷新模型',
+        quota: '查积分', refresh: '刷新令牌', heartbeat: '设备心跳', models: '刷新模型', test: '测试',
         'mobile-grant': '领移动端奖励', enable: '启用', disable: '停用', remove: '删除',
       }[action] ?? action;
       setNotice({ kind: 'ok', text: `${account.name || account.uid} ${label}完成` });
@@ -1131,6 +1173,22 @@ function RaccoonSettingsPage(props) {
     setNotice({ kind: 'ok', text: '账号已保存' });
     await reload({ force: true });
   }, [reload]);
+
+  const onBatchCheckin = useCallback(async () => {
+    setBusyAction('__checkin');
+    try {
+      const ids = (state?.accounts ?? []).map((account) => account.id);
+      const out = await api('/accounts/batch', { method: 'POST', body: { ids, action: 'checkin' } });
+      const rows = out.results ?? [];
+      const claimable = rows.filter((row) => row.claimable === true).length;
+      setNotice({ kind: claimable > 0 ? 'warn' : 'ok', text: `签到状态：${rows.length} 个账号，${claimable} 个今天可领（官方需验证码，去官网领取）` });
+      await reload();
+    } catch (e) {
+      setNotice({ kind: 'error', text: `批量签到失败：${errText(e)}` });
+    } finally {
+      setBusyAction('');
+    }
+  }, [state, reload]);
 
   const onKeepAlive = useCallback(async () => {
     setBusyAction('__keepalive');
@@ -1216,6 +1274,7 @@ function RaccoonSettingsPage(props) {
                 onLoggedIn={onLoggedIn}
                 onPool={onPool}
                 onKeepAlive={onKeepAlive}
+                onBatchCheckin={onBatchCheckin}
                 onAdoptDesktop={onAdoptDesktop}
                 onExport={onExport}
                 onImport={onImport}
@@ -1273,7 +1332,20 @@ function RaccoonQuotaView({ state, loading, model, onRefresh }) {
       <PopoverDivider />
       {accounts.length === 0 ? <Text size="sm">还没有登录小浣熊账号，去 设置 → 商汤小浣熊 登录。</Text> : null}
       {accounts.slice(0, 8).map((account) => (
-        <PopoverItem key={account.id} description={accountStatus(account).label}>
+        <PopoverItem
+          key={account.id}
+          description={`${accountStatus(account).label}${state?.pool?.selectedId === account.id ? ' · 当前选用' : ''}`}
+          onClick={() => {
+            void (async () => {
+              try {
+                await api('/pool', { method: 'POST', body: { selectedId: account.id, enabled: false } });
+                await onRefresh();
+              } catch {
+                /* 切换失败保持原状 */
+              }
+            })();
+          }}
+        >
           {account.name || account.uid}：{formatPoints(account.quota?.balance)}
         </PopoverItem>
       ))}

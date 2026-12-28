@@ -65,6 +65,7 @@ export function toAccountView(account) {
     reason,
     disabled: account.disabled === true,
     expiresAt: account.expiresAt ?? 0,
+    expiresAssumed: account.expiresAssumed === true,
     expiresInSec,
     hasRefreshToken: typeof account.refreshToken === 'string' && account.refreshToken !== '',
     iam: (account.refreshToken ?? '') === '',
@@ -73,6 +74,10 @@ export function toAccountView(account) {
     lastRefreshAt: account.lastRefreshAt ?? 0,
     lastError: account.lastError || '',
     grantedDesktop: account.grantedDesktop === true,
+    lastUsedReason: account.lastUsedReason || '',
+    lastProbe: account.lastProbe ?? null,
+    coolUntil: account.coolUntil ?? 0,
+    coolInSec: account.coolUntil ? Math.max(0, Math.round((account.coolUntil - Date.now()) / 1000)) : 0,
     lastAliveAt: account.lastAliveAt ?? 0,
     lastAliveOk: account.lastAliveOk === true,
     lastAliveMessage: account.lastAliveMessage || '',
@@ -256,21 +261,7 @@ export function createAccountPool({
     }
     const candidates = alive.filter((account) => account.inPool !== false);
     const poolList = candidates.length > 0 ? candidates : alive;
-    const horizon = Date.now() + 30 * 24 * 3600_000;
-    const ranked = [...poolList].sort((left, right) => {
-      const leftExpiring = nearestExpiryMs(left) !== undefined && nearestExpiryMs(left) <= horizon;
-      const rightExpiring = nearestExpiryMs(right) !== undefined && nearestExpiryMs(right) <= horizon;
-      if (leftExpiring !== rightExpiring) return leftExpiring ? -1 : 1;
-      if (leftExpiring && rightExpiring) return (nearestExpiryMs(left) ?? 0) - (nearestExpiryMs(right) ?? 0);
-      const leftCredits = left.quota?.balance;
-      const rightCredits = right.quota?.balance;
-      const leftKnown = typeof leftCredits === 'number';
-      const rightKnown = typeof rightCredits === 'number';
-      if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
-      if (leftKnown && rightKnown && leftCredits !== rightCredits) return rightCredits - leftCredits;
-      if ((right.priority ?? 0) !== (left.priority ?? 0)) return (right.priority ?? 0) - (left.priority ?? 0);
-      return (right.expiresAt ?? 0) - (left.expiresAt ?? 0);
-    });
+    const ranked = rankCandidates(poolList);
     if (cfg.accounts.autoSelect === 'least-used') {
       return ranked.reduce((best, account) => ((account.lastUsedAt ?? 0) < (best.lastUsedAt ?? 0) ? account : best), ranked[0]);
     }
@@ -290,11 +281,73 @@ export function createAccountPool({
     return ends.length === 0 ? undefined : Math.min(...ends);
   }
 
-  async function markUsed(id) {
+  async function markUsed(id, reason = '') {
     const index = accounts.findIndex((account) => account.id === id);
     if (index === -1) return;
-    accounts[index] = { ...accounts[index], lastUsedAt: Math.floor(Date.now() / 1000) };
+    accounts[index] = {
+      ...accounts[index],
+      lastUsedAt: Math.floor(Date.now() / 1000),
+      lastUsedReason: String(reason || '').slice(0, 120),
+    };
     await persist();
+  }
+
+  /** 给账号设置冷却（限流后暂时不参与选号）。 */
+  async function setCooldown(id, ms, reason = '') {
+    await load();
+    const index = accounts.findIndex((account) => account.id === id);
+    if (index === -1) return;
+    const until = Date.now() + Math.max(1_000, ms);
+    accounts[index] = { ...accounts[index], coolUntil: until, lastError: reason || accounts[index].lastError };
+    await persist();
+  }
+
+  /** 记录一次自动换号（诊断用）。 */
+  function recordFailover({ fromId, toId, reason }) {
+    writeState({
+      lastFailover: {
+        at: Math.floor(Date.now() / 1000),
+        fromId: fromId ?? '',
+        toId: toId ?? '',
+        reason: String(reason || '').slice(0, 160),
+      },
+    });
+  }
+
+  /** 预测下一次请求会用哪个账号，以及为什么（不消耗轮询计数）。 */
+  function effective() {
+    const alive = accounts.filter((account) => usableOf(account));
+    if (alive.length === 0) return { id: undefined, reason: '没有可用账号' };
+    if (!state.poolEnabled) {
+      const chosen = alive.find((account) => account.id === state.selectedId) ?? alive[0];
+      return { id: chosen.id, reason: state.selectedId === chosen.id ? '账号池已关闭，使用当前选用' : '账号池已关闭，当前选用不可用，回退到第一个可用账号' };
+    }
+    const inPool = alive.filter((account) => account.inPool !== false);
+    if (inPool.length === 0) {
+      const chosen = alive.find((account) => account.id === state.selectedId) ?? alive[0];
+      return { id: chosen.id, reason: '没有账号勾选进池，回退到当前选用' };
+    }
+    const ranked = rankCandidates(inPool);
+    return { id: ranked[0].id, reason: '池已启用：可用 → 快过期先花 → 积分高 → 凭据新 → 优先级' };
+  }
+
+  /** 抽出排序（select 与 effective 共用一份规则）。 */
+  function rankCandidates(list) {
+    const horizon = Date.now() + 30 * 24 * 3600_000;
+    return [...list].sort((left, right) => {
+      const leftExpiring = nearestExpiryMs(left) !== undefined && nearestExpiryMs(left) <= horizon;
+      const rightExpiring = nearestExpiryMs(right) !== undefined && nearestExpiryMs(right) <= horizon;
+      if (leftExpiring !== rightExpiring) return leftExpiring ? -1 : 1;
+      if (leftExpiring && rightExpiring) return (nearestExpiryMs(left) ?? 0) - (nearestExpiryMs(right) ?? 0);
+      const leftCredits = left.quota?.balance;
+      const rightCredits = right.quota?.balance;
+      const leftKnown = typeof leftCredits === 'number';
+      const rightKnown = typeof rightCredits === 'number';
+      if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
+      if (leftKnown && rightKnown && leftCredits !== rightCredits) return rightCredits - leftCredits;
+      if ((right.priority ?? 0) !== (left.priority ?? 0)) return (right.priority ?? 0) - (left.priority ?? 0);
+      return (right.expiresAt ?? 0) - (left.expiresAt ?? 0);
+    });
   }
 
   async function markError(id, message) {
@@ -351,6 +404,7 @@ export function createAccountPool({
         orgCode: normalizeOrg(data.office_identity, account.orgCode),
       };
       await update(id, next);
+      if (account.source === 'desktop') writeBackDesktop(next);
       logger?.info?.(`dsh-raccoon: 账号 ${account.name || account.id} 令牌已刷新（剩余 ${Math.max(0, expiresAt - Math.floor(Date.now() / 1000))}s）`);
       return next;
     })().finally(() => {
@@ -670,6 +724,40 @@ export function createAccountPool({
     };
   }
 
+  /**
+   * 把刷新后的令牌写回桌面端 auth.json（保键序、保未知字段、临时文件 + rename）。
+   * 只在 source === 'desktop' 且配置打开时做；首次写回前留一份备份。
+   */
+  function writeBackDesktop(credential) {
+    const cfg = getConfig();
+    if (cfg.accounts.writeBackDesktop !== true) return { ok: false, skipped: true };
+    const probe = probeDesktop();
+    if (probe.ok !== true) return { ok: false, skipped: true };
+    try {
+      const raw = fs.readFileSync(probe.path, 'utf8');
+      const doc = JSON.parse(raw);
+      const holder = doc?.data !== null && typeof doc.data === 'object' ? doc.data : doc;
+      const backupPath = path.join(os.homedir(), '.dsh', 'raccoon-desktop-auth-backup.json');
+      if (!fs.existsSync(backupPath)) {
+        fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+        fs.writeFileSync(backupPath, raw, { encoding: 'utf8', mode: 0o600 });
+      }
+      // 原地改值：JSON.stringify 保插入序，客户端 diff 才不会看到无意义变更。
+      if ('access_token' in holder) holder.access_token = credential.accessToken;
+      else holder.accessToken = credential.accessToken;
+      if ('refresh_token' in holder && credential.refreshToken !== '') holder.refresh_token = credential.refreshToken;
+      if ('expires_at' in holder) holder.expires_at = credential.expiresAt;
+      const tmp = `${probe.path}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, probe.path);
+      logger?.info?.('dsh-raccoon: 已把刷新后的令牌写回桌面端 auth.json');
+      return { ok: true, path: probe.path };
+    } catch (error) {
+      logger?.warn?.(`dsh-raccoon: 写回桌面端 auth.json 失败（忽略）：${error?.message ?? error}`);
+      return { ok: false, message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   /** 读本机小浣熊桌面端的登录态（`~/.box-agent/config/auth.json`）。 */
   function probeDesktop() {
     const dir = process.env.BOX_AGENT_CONFIG_DIR?.trim();
@@ -870,7 +958,10 @@ export function createAccountPool({
           orgCode: String(row?.orgCode ?? '').trim(),
           accessToken,
           refreshToken: String(credential?.refresh_token ?? credential?.refreshToken ?? '').trim(),
-          expiresAt: Number(credential?.expires_at ?? credential?.expiresAt ?? 0) || tokenExpiry(accessToken),
+          // 解析不出到期时间时按 30 天估（标记 assumed，面板会显示「按 30 天估」），
+          // 否则 expiresAt=0 会被当成「已过期」直接不可用。
+          expiresAt: Number(credential?.expires_at ?? credential?.expiresAt ?? 0) || tokenExpiry(accessToken) || Math.floor(Date.now() / 1000) + 30 * 86_400,
+          expiresAssumed: (Number(credential?.expires_at ?? credential?.expiresAt ?? 0) || tokenExpiry(accessToken)) === 0,
           device,
           source: row?.source ?? (credential?.token_kind === 'iam' ? 'import-iam' : 'import'),
           inPool: row?.inPool !== false,
@@ -895,6 +986,7 @@ export function createAccountPool({
     writeState,
     setPool,
     adoptDesktop,
+    writeBackDesktop,
     probeDesktop,
     checkinStatus,
     fetchBills,
@@ -908,6 +1000,9 @@ export function createAccountPool({
     select,
     acquire,
     markUsed,
+    recordFailover,
+    setCooldown,
+    effective,
     markError,
     refresh,
     needsRefresh: (account) => needsRefresh(account, getConfig()),

@@ -359,6 +359,54 @@ await t('保活全量：汇总成功与失败，状态可读', async () => {
   assert.equal(status.enabled, true);
 });
 
+await t('冷却中的账号不参与选号', async () => {
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream: makeUpstream(), getConfig: () => cfg, logger: null, ...paths() });
+  await pool.upsert(makeAccount({ id: 'c1', uid: 'c1', quota: { balance: 999 } }));
+  await pool.upsert(makeAccount({ id: 'c2', uid: 'c2', quota: { balance: 1 } }));
+  await pool.setCooldown('c1', 60_000, '限流');
+  assert.equal(pool.select().id, 'c2', '冷却中的高分账号要跳过');
+  assert.ok(pool.get('c1').coolUntil > Date.now());
+  await pool.remove('c1'); await pool.remove('c2');
+});
+
+await t('effective 预测与换号记录可读', async () => {
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream: makeUpstream(), getConfig: () => cfg, logger: null, ...paths() });
+  await pool.upsert(makeAccount({ id: 'e1', uid: 'e1', quota: { balance: 10 } }));
+  await pool.upsert(makeAccount({ id: 'e2', uid: 'e2', quota: { balance: 99 } }));
+  pool.setPool({ poolEnabled: true });
+  const eff = pool.effective();
+  assert.equal(eff.id, 'e2', '积分高的优先');
+  assert.match(eff.reason, /池已启用/u);
+  pool.recordFailover({ fromId: 'e2', toId: 'e1', reason: '429' });
+  assert.equal(pool.readState().lastFailover.toId, 'e1');
+  await pool.remove('e1'); await pool.remove('e2');
+});
+
+await t('桌面端账号刷新后写回 auth.json（保键序、保未知字段、留备份）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'raccoon-desktop-'));
+  const authPath = path.join(dir, 'auth.json');
+  fs.writeFileSync(authPath, JSON.stringify({ version: 1, data: { access_token: 'old-token', refresh_token: 'old-rt', expires_at: 1, keep_me: 'yes' } }), 'utf8');
+  process.env.RACCOON_AUTH_FILE = authPath;
+  const upstream = makeUpstream({ jsonHandler: (p) => {
+    if (p.includes('/auth/v1/refresh')) {
+      const exp = Math.floor(Date.now() / 1000) + 86400;
+      return { code: 0, data: { access_token: `h.${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.s`, refresh_token: 'new-rt' } };
+    }
+    return { code: 0, data: {} };
+  } });
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  await pool.upsert(makeAccount({ id: 'd1', uid: 'd1', source: 'desktop', expiresAt: Math.floor(Date.now() / 1000) + 60 }));
+  await pool.refresh('d1', { force: true });
+  const saved = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+  if (saved.data.refresh_token !== 'new-rt') console.error('saved:', JSON.stringify(saved).slice(0,300));
+  assert.equal(saved.data.refresh_token, 'new-rt');
+  assert.equal(saved.data.keep_me, 'yes', '未知字段必须保留');
+  assert.ok(saved.data.access_token !== 'old-token');
+  assert.ok(fs.existsSync(path.join(os.homedir(), '.dsh', 'raccoon-desktop-auth-backup.json')), '首次写回要留备份');
+  delete process.env.RACCOON_AUTH_FILE;
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 if (fail.length > 0) {
   console.error(`accounts-mock: ${fail.length} 项失败`);
   process.exit(1);

@@ -39,6 +39,7 @@ export const CONFIG_DEFAULTS = Object.freeze({
     keepAliveMinutes: 30,
     refreshBeforeExpiryMinutes: 30,
     grantDesktopPoints: true,
+    writeBackDesktop: true,
   },
   generation: {
     contextWindow: 200_000,
@@ -159,6 +160,11 @@ export const Config = z.object({
         .default(CONFIG_DEFAULTS.accounts.grantDesktopPoints)
         .volatile()
         .description('登录成功后自动领一次桌面端登录积分（官方幂等：首登 +3000）'),
+      writeBackDesktop: z
+        .boolean()
+        .default(CONFIG_DEFAULTS.accounts.writeBackDesktop)
+        .volatile()
+        .description('从桌面端导入的账号在刷新令牌后写回 ~/.box-agent/config/auth.json（避免客户端掉登录）'),
     })
     .default({ ...CONFIG_DEFAULTS.accounts })
     .volatile()
@@ -367,6 +373,7 @@ export function readRaccoonConfig(raw) {
       keepAliveMinutes: cleanNumber(accounts.keepAliveMinutes, CONFIG_DEFAULTS.accounts.keepAliveMinutes, 0, 1_440),
       refreshBeforeExpiryMinutes: cleanNumber(accounts.refreshBeforeExpiryMinutes, CONFIG_DEFAULTS.accounts.refreshBeforeExpiryMinutes, 0, 10_080),
       grantDesktopPoints: cleanBool(accounts.grantDesktopPoints, CONFIG_DEFAULTS.accounts.grantDesktopPoints),
+      writeBackDesktop: cleanBool(accounts.writeBackDesktop, CONFIG_DEFAULTS.accounts.writeBackDesktop),
     },
     generation: {
       contextWindow: cleanNumber(generation.contextWindow, CONFIG_DEFAULTS.generation.contextWindow, 1_000, 4_000_000),

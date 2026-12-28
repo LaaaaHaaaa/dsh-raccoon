@@ -214,6 +214,25 @@ await t('上游鉴权失败映射 401，超时 504，其余 502', async () => {
   await l3.close();
 });
 
+await t('账号「测试」：成功记录 lastProbe，可用性判定', async () => {
+  await call('/plugins/dsh-raccoon/accounts/import', { method: 'POST', body: { text: JSON.stringify({ id: 'tp-1', name: '测试号', access_token: 'tok-tp' }) } });
+  const out = await call('/plugins/dsh-raccoon/account/tp-1', { method: 'POST', body: { action: 'test' } });
+  assert.equal(out.status, 200);
+  if (out.json.probe.outcome !== 'ok') console.error('probe message:', out.json.probe.outcome, out.json.probe.message);
+  assert.equal(out.json.probe.outcome, 'ok');
+  assert.ok(out.json.probe.latencyMs >= 0);
+});
+
+await t('/state 给出本次会用谁、最近换号、桌面端探测与版本', async () => {
+  const out = await call('/plugins/dsh-raccoon/state');
+  assert.equal(out.status, 200);
+  assert.ok(out.json.effective !== undefined);
+  assert.equal(typeof out.json.effective.reason, 'string');
+  assert.ok('lastFailover' in out.json);
+  assert.equal(typeof out.json.desktop.detected, 'boolean');
+  assert.equal(typeof out.json.version, 'string');
+});
+
 await t('保活：状态查询与立即保活', async () => {
   const before = await call('/plugins/dsh-raccoon/keepalive');
   assert.equal(before.status, 200);

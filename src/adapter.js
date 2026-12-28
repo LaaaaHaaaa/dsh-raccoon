@@ -203,7 +203,7 @@ export class RaccoonAdapter extends LlmAdapter {
           const usage = projector.usage;
           this.logger?.info?.(`dsh-raccoon: ${entry.id} ${Date.now() - startedAt}ms account=${account.name} in=${usage?.inputTokens ?? '?'} out=${usage?.outputTokens ?? '?'}`);
         }
-        void this.pool.markUsed(account.id).catch(() => undefined);
+        void this.pool.markUsed(account.id, this.pool.effective?.().reason ?? '').catch(() => undefined);
         return;
       } catch (error) {
         const aborted = options.signal?.aborted === true;
@@ -227,12 +227,26 @@ export class RaccoonAdapter extends LlmAdapter {
             this.logger?.warn?.(`dsh-raccoon: 强制刷新令牌失败：${refreshError?.message ?? refreshError}`);
           }
         }
+        // 限流：给这个账号设冷却，避免下一轮又挑到它。
+        if (code === UPSTREAM_CODE.RATE_LIMIT) {
+          const coolMs = error instanceof UpstreamError && error.retryAfterMs !== undefined
+            ? error.retryAfterMs
+            : 5 * 60_000;
+          void this.pool.setCooldown?.(account.id, coolMs, '上游限流，冷却中').catch(() => undefined);
+        }
         // 只有「账号本身有问题」（鉴权 / 配额）才换下一个号；传输 / 服务端错误沿用同一个号重试。
         if ((AUTH_CODES.has(code) || code === UPSTREAM_CODE.QUOTA) && !triedAccounts.includes(account.id)) {
           triedAccounts.push(account.id);
         }
         if (code === UPSTREAM_CODE.RATE_LIMIT && !triedAccounts.includes(account.id)) {
           triedAccounts.push(account.id);
+        }
+        // 记录一次换号（下一次循环会取别的号），给诊断页看。
+        if (triedAccounts.includes(account.id) && attempt < attempts) {
+          const nextPick = this.pool.select?.({ exclude: triedAccounts });
+          if (nextPick !== undefined) {
+            this.pool.recordFailover?.({ fromId: account.id, toId: nextPick.id, reason: `${code}：${error?.message ?? ''}` });
+          }
         }
         const retriable = error instanceof UpstreamError ? error.retriable : true;
         if (emitted || !retriable || attempt >= attempts) {

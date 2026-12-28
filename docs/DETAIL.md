@@ -95,6 +95,12 @@ DSH 会话
 实测（2026-12-28，两个 IAM 号）：`setting_info` 返回 `status: claimable` 且**不会**自动入账，
 说明签到必须走带验证码的网页领取；`points/v1/tasks` 的新手任务三态均为 `completed`（登录奖励已领过）。
 
+## 倍率与活动
+
+目录每行带 `billing_multiplier`（标价倍率）、`billing_effective_multiplier`（实付倍率）、
+`billing_status` / `billing_status_note`（如 `limited_free` / 「活动限免」「限时折扣」）、`params.max_tokens`。
+实测 13 个模型里 6 个带活动文案、11 个带 `vision` 标签。
+
 ## 模型目录与思考档位
 
 官方目录形状（`categories[].type === 'chat'`）：
@@ -163,7 +169,8 @@ DSH 会话
 
 ## 已知边界
 
-- 官方首期对多模态内容返回 `unsupported_content`，图片能力需上游放开后才可用（插件已支持三档配置）。
+- 图片：目录 `tags` 含 `vision` 的模型可直接发图（2026-12-28 实测 `sn-deepseek-v4-1-flash-1017` 识别 1x1 PNG 成功）；
+  未标记 vision 的模型会按 text-only 处理。
 - 每日签到与短信登录受阿里云验证码保护，插件不自动执行。
 - 令牌临近过期时的 `refresh_token` 轮换行为上游未公开；插件按「到期前 N 分钟刷新 + 401 强制刷新」处理。
 - 直连依赖官方对普通 HTTPS 客户端的接受度；若你的网络出口被风控，可在高级设置里配代理。

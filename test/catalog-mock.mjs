@@ -87,6 +87,21 @@ await t('思考档位按 raccoon_thinking 归一（含 can_disable）', async ()
   assert.deepEqual(internal.efforts, [], 'managed=false 不暴露档位');
 });
 
+await t('倍率 / 活动 / maxTokens / tags.vision 都能解析', async () => {
+  const cfg = readRaccoonConfig({});
+  const entry = normalizeModel({
+    model_name: 'sn-x', name: 'x', description: 'x', visible: true,
+    tags: ['vision', 'fast'],
+    billing_multiplier: 0.5, billing_effective_multiplier: 0, billing_status: 'limited_free', billing_status_note: '活动限免',
+    params: { context_window: 512000, max_tokens: 100000 },
+  }, cfg);
+  assert.equal(entry.multiplier, 0.5);
+  assert.equal(entry.effectiveMultiplier, 0);
+  assert.equal(entry.promotionNote, '活动限免');
+  assert.equal(entry.maxOutputTokens, 100000);
+  assert.equal(entry.supportsImages, true, 'tags 里的 vision 也算视觉');
+});
+
 await t('能力与上下文来自目录', async () => {
   const { catalog } = build();
   const entries = await catalog.list();

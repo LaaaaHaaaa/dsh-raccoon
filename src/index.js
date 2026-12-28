@@ -9,6 +9,9 @@
  *  3. 把官方模型目录与流式对话投影成 DSH provider `raccoon`，并挂面板路由。
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Config, PROVIDER_ID, PROVIDER_LABEL, ROUTE_PREFIX, readRaccoonConfig } from './config.js';
 import { createUpstream } from './http.js';
 import { createAccountPool } from './accounts.js';
@@ -16,6 +19,16 @@ import { createLoginManager } from './auth.js';
 import { createCatalog } from './catalog.js';
 import { RaccoonAdapter } from './adapter.js';
 import { createRaccoonRoutesHandler, pathnameOf, sendJson } from './routes.js';
+
+/** 插件版本（诊断页显示）。 */
+const VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
+    return String(pkg.version ?? '');
+  } catch {
+    return '';
+  }
+})();
 
 export const name = 'llm-raccoon';
 export const inject = ['llm'];
@@ -121,7 +134,15 @@ export function apply(ctx, config) {
   ctx.inject(['webServer'], (webCtx) => {
     const webServer = webCtx.get?.('webServer') ?? webCtx.webServer;
     if (webServer === undefined || typeof webServer.register !== 'function') return;
-    const handler = createRaccoonRoutesHandler({ getConfig, upstream, pool, catalog, login, logger });
+    const handler = createRaccoonRoutesHandler({
+      getConfig,
+      upstream,
+      pool,
+      catalog,
+      login,
+      logger,
+      version: VERSION,
+    });
     const dispose = webServer.register({
       kind: 'prefix',
       path: ROUTE_PREFIX,

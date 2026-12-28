@@ -27,6 +27,7 @@ t('空配置全部落默认值', () => {
   assert.equal(cfg.login.callbackPort, 53682);
   assert.equal(cfg.accounts.autoSelect, 'round-robin');
   assert.equal(cfg.accounts.keepAliveMinutes, 30);
+  assert.equal(cfg.accounts.writeBackDesktop, true);
   assert.equal(cfg.images.mode, 'auto');
   assert.equal(cfg.catalog.includeHidden, true);
   assert.deepEqual(cfg.catalog.disabledModels, []);

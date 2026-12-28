@@ -169,6 +169,13 @@ export function createRaccoonRoutesHandler(deps) {
       })),
       totals,
       pool: pool.readState(),
+      effective: pool.effective(),
+      lastFailover: pool.readState().lastFailover ?? null,
+      desktop: (() => {
+        const probe = pool.probeDesktop();
+        return { detected: probe.ok === true, path: probe.path ?? '', reason: probe.reason ?? '' };
+      })(),
+      version: deps.version ?? '',
       keepAlive: pool.keepAliveStatus(),
       quotaPill: cfg.enabled && cfg.panel.showQuotaPill,
       lowPointsThreshold: cfg.panel.lowPointsThreshold,
@@ -263,7 +270,7 @@ export function createRaccoonRoutesHandler(deps) {
             else if (action === 'in-pool') await pool.update(id, { inPool: true });
             else if (action === 'out-pool') await pool.update(id, { inPool: false });
             else if (action === 'quota') await pool.fetchBalance(id);
-            else if (action === 'checkin') results.push({ id, ok: true, ...(await pool.checkinStatus(id)) });
+            else if (action === 'checkin' || action === 'checkin-all') results.push({ id, ok: true, ...(await pool.checkinStatus(id)) });
             else throw new UpstreamError(`不支持的批量动作 ${action}`, { code: UPSTREAM_CODE.INVALID_REQUEST });
             results.push({ id, ok: true });
           } catch (error) {
@@ -331,6 +338,45 @@ export function createRaccoonRoutesHandler(deps) {
             await pool.refresh(id, { force: true });
             await pool.syncUserInfo(id).catch(() => undefined);
             sendJson(res, 200, { ok: true, account: pool.views().find((view) => view.id === id) ?? null });
+            return true;
+          }
+          case 'test': {
+            const started = Date.now();
+            try {
+              const entries = await catalog.list();
+              const modelId = entries[0]?.id;
+              if (modelId === undefined) throw new UpstreamError('目录里没有模型，先刷新目录', { code: UPSTREAM_CODE.UNKNOWN_MODEL });
+              const body = { model: modelId, stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: '只回复：OK' }], max_tokens: 16 };
+              const response = await upstream.openStream(ENDPOINTS.chatCompletions, {
+                body,
+                headers: agentHeaders(account.device, {
+                  token: account.accessToken,
+                  orgCode: account.orgCode,
+                  sessionId: formatSessionId(`test-${crypto.randomUUID()}`),
+                  turnId: newTurnId(),
+                }),
+                signal: AbortSignal.timeout?.(45_000),
+                secrets: [account.accessToken],
+              });
+              const { sseEvents } = await import('./http.js');
+              let text = '';
+              for await (const event of sseEvents(response, { idleMs: 30_000, totalMs: 45_000 })) {
+                const delta = event?.choices?.[0]?.delta;
+                if (typeof delta?.content === 'string') text += delta.content;
+                if (text.length >= 8) break;
+              }
+              const probe = { outcome: 'ok', message: (text.trim() || '可用').slice(0, 60), atMs: Date.now(), latencyMs: Date.now() - started };
+              await pool.update(id, { lastProbe: probe });
+              sendJson(res, 200, { ok: true, probe });
+            } catch (error) {
+              const code = error?.code ?? 'UNKNOWN';
+              const outcome = code === UPSTREAM_CODE.RATE_LIMIT ? 'rate-limited'
+                : code === UPSTREAM_CODE.QUOTA ? 'out-of-credit'
+                  : code === UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED || code === UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID ? 'rejected' : 'failed';
+              const probe = { outcome, message: redact(error?.message ?? String(error)), atMs: Date.now(), latencyMs: Date.now() - started };
+              await pool.update(id, { lastProbe: probe, ...(outcome === 'rejected' ? { disabled: true } : {}) });
+              sendJson(res, 200, { ok: false, probe });
+            }
             return true;
           }
           case 'keepalive': {

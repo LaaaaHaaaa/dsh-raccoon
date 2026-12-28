@@ -67,12 +67,19 @@ export function normalizeModel(raw, cfg) {
   if (id === '') return null;
   const params = raw?.params !== null && typeof raw.params === 'object' ? raw.params : {};
   const { efforts, defaultEffort } = resolveEfforts(params, cfg);
+  const tags = Array.isArray(raw?.tags) ? raw.tags.filter((t) => typeof t === 'string') : [];
   const supportsImages = raw?.supports_images === true
     || raw?.modalities?.input?.includes?.('image') === true
     || params?.supports_images === true
-    || params?.vision === true;
+    || params?.vision === true
+    || tags.includes('vision');
   const contextWindow = numberOr(params.context_window ?? params.max_allowed_size, cfg.generation.contextWindow);
-  const maxOutputTokens = numberOr(params.max_output_tokens, 0);
+  const maxOutputTokens = numberOr(params.max_output_tokens ?? params.max_tokens, 0);
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : null);
+  const multiplier = num(raw?.billing_multiplier);
+  const effectiveMultiplier = num(raw?.billing_effective_multiplier);
+  const billingStatus = typeof raw?.billing_status === 'string' ? raw.billing_status : '';
+  const promotionNote = typeof raw?.billing_status_note === 'string' ? raw.billing_status_note : '';
   return {
     provider: PROVIDER_ID,
     id,
@@ -83,6 +90,12 @@ export function normalizeModel(raw, cfg) {
     supportsImages,
     supportsToolCall: params?.supports_tool_call !== false,
     visible: raw?.visible !== false,
+    tags,
+    multiplier,
+    effectiveMultiplier,
+    billingStatus,
+    promotionNote,
+    defaultLevel: typeof params?.raccoon_thinking?.default_level === 'string' ? params.raccoon_thinking.default_level : '',
     efforts,
     defaultEffort,
     inputModalities: supportsImages ? ['text', 'image'] : ['text'],
