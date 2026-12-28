@@ -45,6 +45,36 @@ DSH 会话
 `X-RACCOON-Session-ID` 由 DSH 的 `sessionId` 做 sha256 派生，同一会话稳定，账单里能看到对应的
 `biz_id`。
 
+## 账号池规则
+
+排序键（仅在池开关打开、且账号勾选了 `inPool` 时生效）：
+
+1. 可用（未停用、令牌未过期、不在冷却）
+2. 30 天内到期的额度优先花掉（更早到期者更优先）
+3. 可用积分高
+4. 凭据新（`expiresAt` 大）
+5. 优先级 `priority` 大
+
+换号边界：401/403 令牌问题、429 限流、积分耗尽、5xx/传输错误 → 换号；
+400/404 请求或模型问题 → 不换号；**流已开始（已产出第一块）→ 绝不换号**。
+
+`autoSelect` 只是在这套排序之上的取法：`first` 取排序第一个、`round-robin` 轮询、
+`least-used` 取最久未用。池开关与当前选用存在 `~/.dsh/dsh-raccoon-state.json`。
+
+## 活动与签到接口
+
+| 用途 | 接口 |
+| --- | --- |
+| 每日签到状态 | `GET /api/web/office/v3/setting_info` → `data.daily_point_claim{status,points,business_date_timestamp}` |
+| 新手任务 / 邀请 | `GET /api/web/points/v1/tasks` → `invite`、`new_user_task_states` |
+| 积分账单 | `GET /api/web/points/v2/bills` |
+| 桌面端登录奖励 | `POST /api/web/desktop/v1/login/points/grant` |
+| 移动端登录奖励 | `POST /api/web/mobile/v1/login/points/grant` |
+| 扫码创码 / 轮询 | `POST /api/iam/v1/auth/mp/qrcode` / `POST /api/iam/v1/auth/mp/qrcode/login` |
+
+实测（2026-12-28，两个 IAM 号）：`setting_info` 返回 `status: claimable` 且**不会**自动入账，
+说明签到必须走带验证码的网页领取；`points/v1/tasks` 的新手任务三态均为 `completed`（登录奖励已领过）。
+
 ## 模型目录与思考档位
 
 官方目录形状（`categories[].type === 'chat'`）：

@@ -168,6 +168,7 @@ export function createRaccoonRoutesHandler(deps) {
         defaultEffort: entry.defaultEffort,
       })),
       totals,
+      pool: pool.readState(),
       quotaPill: cfg.enabled && cfg.panel.showQuotaPill,
       lowPointsThreshold: cfg.panel.lowPointsThreshold,
       autoSelect: cfg.accounts.autoSelect,
@@ -210,6 +211,83 @@ export function createRaccoonRoutesHandler(deps) {
         const body = await readJsonBody(req);
         const out = await login.submitCode(body.code ?? '');
         sendJson(res, out.status === 'success' ? 200 : 400, out);
+        return true;
+      }
+      if (method === 'POST' && sub === '/login/qr/start') {
+        sendJson(res, 200, await login.startQr());
+        return true;
+      }
+      if (method === 'GET' && sub === '/login/qr/poll') {
+        sendJson(res, 200, await login.pollQr(queryOf(req.url).get('sessionId') ?? ''));
+        return true;
+      }
+      if (method === 'POST' && sub === '/accounts/adopt-desktop') {
+        const out = await pool.adoptDesktop();
+        if (out.ok === true) catalog.reset();
+        sendJson(res, out.ok === true ? 200 : 409, out);
+        return true;
+      }
+      if (method === 'GET' && sub === '/accounts/desktop-probe') {
+        sendJson(res, 200, pool.probeDesktop());
+        return true;
+      }
+      if (method === 'POST' && sub === '/accounts/import') {
+        const body = await readJsonBody(req);
+        const out = await pool.importAccounts(body.text ?? body);
+        catalog.reset();
+        sendJson(res, 200, out);
+        return true;
+      }
+      if (method === 'POST' && sub === '/accounts/export') {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids) && body.ids.length > 0 ? body.ids.map(String) : pool.list().map((account) => account.id);
+        sendJson(res, 200, await pool.exportAccounts(ids));
+        return true;
+      }
+      if (method === 'POST' && sub === '/accounts/batch') {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+        const action = String(body.action ?? '');
+        const results = [];
+        for (const id of ids) {
+          const account = pool.get(id);
+          if (account === undefined) {
+            results.push({ id, ok: false, message: '账号不存在' });
+            continue;
+          }
+          try {
+            if (action === 'disable') await pool.update(id, { disabled: true });
+            else if (action === 'enable') await pool.update(id, { disabled: false });
+            else if (action === 'remove') await pool.remove(id);
+            else if (action === 'in-pool') await pool.update(id, { inPool: true });
+            else if (action === 'out-pool') await pool.update(id, { inPool: false });
+            else if (action === 'quota') await pool.fetchBalance(id);
+            else if (action === 'checkin') results.push({ id, ok: true, ...(await pool.checkinStatus(id)) });
+            else throw new UpstreamError(`不支持的批量动作 ${action}`, { code: UPSTREAM_CODE.INVALID_REQUEST });
+            results.push({ id, ok: true });
+          } catch (error) {
+            results.push({ id, ok: false, message: redact(error?.message ?? String(error)) });
+          }
+        }
+        catalog.reset();
+        sendJson(res, 200, { results });
+        return true;
+      }
+      if (method === 'POST' && sub === '/pool') {
+        const body = await readJsonBody(req);
+        const patch = {};
+        if (typeof body.enabled === 'boolean') patch.poolEnabled = body.enabled;
+        if (typeof body.selectedId === 'string') patch.selectedId = body.selectedId;
+        sendJson(res, 200, { ok: true, pool: pool.setPool(patch) });
+        return true;
+      }
+      if (method === 'GET' && sub === '/activities') {
+        const id = queryOf(req.url).get('accountId') ?? undefined;
+        const [tasks, checkin] = await Promise.all([
+          pool.fetchTasks(id ?? undefined).catch(() => null),
+          pool.checkinStatus(id ?? undefined).catch(() => null),
+        ]);
+        sendJson(res, 200, { tasks, checkin });
         return true;
       }
       if (method === 'POST' && sub === '/login/cancel') {
@@ -278,6 +356,24 @@ export function createRaccoonRoutesHandler(deps) {
             } catch (error) {
               sendJson(res, 409, { ok: false, message: redact(error?.message ?? String(error)) });
             }
+            return true;
+          }
+          case 'checkin': {
+            sendJson(res, 200, { ok: true, checkin: await pool.checkinStatus(id) });
+            return true;
+          }
+          case 'bills': {
+            sendJson(res, 200, { ok: true, bills: await pool.fetchBills(id) });
+            return true;
+          }
+          case 'tasks': {
+            sendJson(res, 200, { ok: true, tasks: await pool.fetchTasks(id) });
+            return true;
+          }
+          case 'in-pool':
+          case 'out-pool': {
+            const account = await pool.update(id, { inPool: action === 'in-pool' });
+            sendJson(res, 200, { ok: true, account: pool.views().find((view) => view.id === account.id) ?? null });
             return true;
           }
           case 'models': {

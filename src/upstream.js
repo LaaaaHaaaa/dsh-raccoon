@@ -22,6 +22,11 @@ export const ENDPOINTS = Object.freeze({
   desktopGrant: '/api/web/desktop/v1/login/points/grant',
   mobileGrant: '/api/web/mobile/v1/login/points/grant',
   modelCatalog: '/api/web/llm/v2/model_catalog',
+  qrCreate: '/api/iam/v1/auth/mp/qrcode',
+  qrPoll: '/api/iam/v1/auth/mp/qrcode/login',
+  settingInfo: '/api/web/office/v3/setting_info',
+  bills: '/api/web/points/v2/bills',
+  tasks: '/api/web/points/v1/tasks',
   balance: '/api/web/points/v1/balance',
   chatCompletions: '/api/web/llm/v2/chat/completions',
 });
@@ -103,6 +108,38 @@ export function desktopHeaders({ token = '', orgCode = '', json = false } = {}) 
   const org = String(orgCode || '').trim();
   if (org !== '' && org !== 'personal') headers['x-org-code'] = org;
   return headers;
+}
+
+/**
+ * 网页/业务请求头（浏览器与桌面壳共用的那套）：语言、客户端平台、版本、origin。
+ * 签到状态、账单、扫码创码这类业务接口用它。
+ */
+export function webHeaders(token = '', orgCode = '') {
+  const headers = {
+    accept: 'application/json',
+    'x-raccoon-language': 'zh-CN',
+    'x-client-platform': process.platform === 'darwin' ? 'desktop-macos' : process.platform === 'win32' ? 'desktop-windows' : 'desktop-linux',
+    'x-client-version': 'v1.0.35',
+    'x-org-code': String(orgCode || '').trim() === 'personal' ? '' : String(orgCode || '').trim(),
+    origin: 'https://xiaohuanxiong.com',
+    'user-agent': 'node',
+  };
+  if (token !== '') headers.authorization = `Bearer ${token}`;
+  return headers;
+}
+
+/** 二维码内容（微信扫的那个地址）。 */
+export function qrContentOf(scanPath, code, site = 'https://xiaohuanxiong.com') {
+  try {
+    const url = new URL(scanPath, site);
+    url.search = '';
+    url.searchParams.set('code', code);
+    url.searchParams.set('appname', '商汤小浣熊');
+    url.searchParams.set('source', 'platform');
+    return url.href;
+  } catch {
+    return `${site}${scanPath}?code=${encodeURIComponent(code)}&appname=${encodeURIComponent('商汤小浣熊')}&source=platform`;
+  }
 }
 
 /** 可信设备绑定 / 心跳头（对齐 desktopTrustedDeviceApi.js）。 */

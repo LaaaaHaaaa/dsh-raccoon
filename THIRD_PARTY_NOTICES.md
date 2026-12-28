@@ -14,6 +14,16 @@
   注明出处与链接。
 - 使用本插件访问官方服务时，请遵守商汤小浣熊的服务条款与 workbuddy2api-panel 的许可声明。
 
+## dsh-connect-raccoon（做法参考，独立实现）
+
+- 项目：<https://github.com/xinstart-1/dsh-connect-raccoon>（MIT）
+- 关系：账号池的挑选规则（显式勾选 / 池开关 / 可用→快过期→积分高→凭据新 的排序键、
+  400 与流中途不换号的边界）、桌面端 `~/.box-agent/config/auth.json` 导入、
+  微信扫码（`/api/iam/v1/auth/mp/qrcode` 创码 + `/login` 轮询）、
+  `setting_info.daily_point_claim` 读签到状态、`points/v2/bills` 读账单——
+  这些**做法与端点**参考了该项目的公开文档与协议取证，代码为本项目按其 DSH 0.3 宿主 API 独立实现，
+  未复制其 TypeScript 源码。许可为 MIT。
+
 ## dsh-qwenwork
 
 - 项目：<https://github.com/LaaaaHaaaa/dsh-qwenwork>（MIT）

@@ -9,6 +9,7 @@ const { createCatalog } = await import('../src/catalog.js');
 const { createAccountPool } = await import('../src/accounts.js');
 const { UpstreamError } = await import('../src/http.js');
 const { makeUpstream, makeAccount } = await import('./_env.mjs');
+import os from 'node:os';
 
 const fail = [];
 const t = async (name, fn) => {
@@ -50,11 +51,21 @@ function build({ jsonHandler } = {}) {
         return { code: 0, data: { access_token: token, refresh_token: 'rt-new' } };
       }
       if (path.includes('user_info')) return { code: 0, data: { id: 'uid-1', name: '小浣熊 A' } };
+      if (path.includes('setting_info')) return { code: 0, data: { daily_point_claim: { enabled: true, status: 'claimable', points: 300 } } };
+      if (path.includes('points/v1/tasks')) return { code: 0, data: { invite: { invite_code: 'INV-1', register_reward_points: 3000, registered_invitee_count: 0, remaining_reward_invitees: 20 }, new_user_task_states: [{ key: 'desktop_login', status: 'completed' }] } };
+      if (path.includes('points/v2/bills')) return { code: 0, data: { items: [{ bill_id: 'b1', points: -4, event_name: '任务消耗', created_at: '2026-12-28T10:00:00+08:00', biz_type: 'desktop' }] } };
       return { code: 0, data: {} };
     }),
   });
   const credentials = memoryCredentials();
-  const pool = createAccountPool({ getDshCredentials: () => credentials, upstream, getConfig: () => cfg, logger: null });
+  const pool = createAccountPool({
+    getDshCredentials: () => credentials,
+    upstream,
+    getConfig: () => cfg,
+    logger: null,
+    statePath: `${os.tmpdir()}/raccoon-state-routes-${Date.now()}-${Math.random().toString(36).slice(2)}.json`,
+    filePath: `${os.tmpdir()}/raccoon-accounts-routes-${Date.now()}-${Math.random().toString(36).slice(2)}.json`,
+  });
   const catalog = createCatalog({ upstream, pool, getConfig: () => cfg, logger: null });
   const loginCalls = [];
   const login = {
@@ -62,6 +73,8 @@ function build({ jsonHandler } = {}) {
     poll: (id) => ({ status: id === 'sid-1' ? 'pending' : 'unknown', message: '', account: null }),
     async submitCode(code) { loginCalls.push(`code:${code}`); return { sessionId: 'sid-2', status: code === 'BAD' ? 'error' : 'success', message: code === 'BAD' ? '授权码已失效' : '', account: null }; },
     cancel: (id) => { loginCalls.push(`cancel:${id}`); return true; },
+    async startQr() { return { sessionId: 'sid-qr', content: 'https://xiaohuanxiong.com/login/mp?code=qr-1&appname=商汤小浣熊&source=platform', expiresAt: Date.now() + 300000, pollIntervalMs: 2000 }; },
+    async pollQr(id) { return { status: id === 'sid-qr' ? 'pending' : 'unknown', message: '', account: null }; },
   };
   const handler = createRaccoonRoutesHandler({ getConfig: () => cfg, upstream, pool, catalog, login, logger: null });
   return { cfg, upstream, pool, catalog, credentials, handler, loginCalls };
@@ -133,6 +146,20 @@ await t('登录三条路由转发到登录管理器', async () => {
   assert.deepEqual(env.loginCalls.filter((c) => c.startsWith('code:')), ['code:OK-1', 'code:BAD']);
 });
 
+await t('活动与诊断：签到状态 + 新手任务 + 邀请码', async () => {
+  const out = await call('/plugins/dsh-raccoon/activities');
+  assert.equal(out.status, 200);
+  assert.equal(out.json.checkin.claimable, true);
+  assert.equal(out.json.tasks.invite.code, 'INV-1');
+  assert.equal(out.json.tasks.newUserTasks[0].status, 'completed');
+});
+
+await t('批量动作：停用 / 入池 / 签到', async () => {
+  const out = await call('/plugins/dsh-raccoon/accounts/batch', { method: 'POST', body: { ids: ['uid-1'], action: 'checkin' } });
+  assert.equal(out.json.results[0].ok, true);
+  assert.equal(out.json.results[0].claimable, true);
+});
+
 await t('账号操作：查积分 / 停用 / 刷新 / 心跳 / 删除', async () => {
   const quota = await call('/plugins/dsh-raccoon/account/uid-1', { method: 'POST', body: { action: 'quota' } });
   assert.equal(quota.status, 200);
@@ -190,6 +217,30 @@ await t('上游鉴权失败映射 401，超时 504，其余 502', async () => {
 await t('未知子路径 404', async () => {
   const out = await call('/plugins/dsh-raccoon/nope');
   assert.equal(out.status, 404);
+});
+
+
+await t('扫码两条路由转给登录管理器', async () => {
+  const qr = await call('/plugins/dsh-raccoon/login/qr/start', { method: 'POST' });
+  assert.equal(qr.status, 200);
+  assert.match(qr.json.content, /^https:\/\/xiaohuanxiong\.com\/login\/mp\?/u);
+  const poll = await call('/plugins/dsh-raccoon/login/qr/poll?sessionId=sid-qr');
+  assert.equal(poll.status, 200);
+  assert.equal(poll.json.status, 'pending');
+});
+
+await t('池开关与导入导出', async () => {
+  const pool = await call('/plugins/dsh-raccoon/pool', { method: 'POST', body: { enabled: false, selectedId: 'uid-x' } });
+  assert.equal(pool.json.ok, true);
+  assert.equal(pool.json.pool.poolEnabled, false);
+  const imported = await call('/plugins/dsh-raccoon/accounts/import', {
+    method: 'POST',
+    body: { text: JSON.stringify([{ name: '导入号', credential: { access_token: 'tok-import-1', uid: 'imp-1' } }]) },
+  });
+  assert.equal(imported.json.imported.length, 1);
+  const exported = await call('/plugins/dsh-raccoon/accounts/export', { method: 'POST', body: {} });
+  assert.equal(exported.json.count, 1);
+  assert.match(exported.json.path, /raccoon-accounts-\d+\.json$/u);
 });
 
 await listener.close();

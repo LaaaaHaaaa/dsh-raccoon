@@ -23,6 +23,15 @@ const t = async (name, fn) => {
 const cfg = readRaccoonConfig({});
 const cfgFirst = readRaccoonConfig({ accounts: { autoSelect: 'first' } });
 
+let seq = 0;
+function paths() {
+  seq += 1;
+  return {
+    statePath: `${os.tmpdir()}/raccoon-state-${process.pid}-${seq}.json`,
+    filePath: `${os.tmpdir()}/raccoon-accounts-${process.pid}-${seq}.json`,
+  };
+}
+
 function makePool({ config = cfg, jsonHandler, credentials } = {}) {
   const upstream = makeUpstream({ jsonHandler });
   const pool = accountsMod.createAccountPool({
@@ -30,13 +39,14 @@ function makePool({ config = cfg, jsonHandler, credentials } = {}) {
     upstream,
     getConfig: () => config,
     logger: null,
+    ...paths(),
   });
   return { pool, upstream };
 }
 
 await t('没有 credentials 服务时落到本机文件（0600），且不进配置', async () => {
   const { pool } = makePool();
-  assert.ok(pool._filePath.endsWith('raccoon-accounts.json'), pool._filePath);
+  assert.match(pool._filePath, /raccoon-accounts.*\.json$/u);
   await pool.upsert(makeAccount({ id: 'file-1', name: '文件账号' }));
   await pool.load({ force: true });
   assert.equal(pool.get('file-1').name, '文件账号');
@@ -105,18 +115,21 @@ await t('选号策略：first / least-used / 跳过停用', async () => {
     upstream: makeUpstream(),
     getConfig: () => readRaccoonConfig({ accounts: { autoSelect: 'least-used' } }),
     logger: null,
+    ...paths(),
   });
-  await least.load({ force: true });
-  // 复用同一份文件：此时 3 个账号都在
-  assert.equal(least.select().id, 's2', 'least-used 取最久未用');
+  await least.upsert(makeAccount({ id: 'l1', uid: 'l1', lastUsedAt: 100 }));
+  await least.upsert(makeAccount({ id: 'l2', uid: 'l2', lastUsedAt: 50 }));
+  assert.equal(least.select().id, 'l2', 'least-used 取最久未用');
   // 轮询：连续两次不同
   const rr = accountsMod.createAccountPool({
     getDshCredentials: () => undefined,
     upstream: makeUpstream(),
     getConfig: () => readRaccoonConfig({}),
     logger: null,
+    ...paths(),
   });
-  await rr.load({ force: true });
+  await rr.upsert(makeAccount({ id: 'r1', uid: 'r1' }));
+  await rr.upsert(makeAccount({ id: 'r2', uid: 'r2' }));
   const a = rr.select()?.id;
   const b = rr.select()?.id;
   assert.notEqual(a, b, '轮询应切换账号');
@@ -151,9 +164,10 @@ await t('令牌快到期才刷新，且同一账号并发只打一次', async ()
     upstream: makeUpstream(),
     getConfig: () => readRaccoonConfig({ accounts: { refreshBeforeExpiryMinutes: 0 } }),
     logger: null,
+    ...paths(),
   });
-  await lazy.load({ force: true });
-  assert.equal(lazy.needsRefresh(lazy.get('r1')), false, '余量为 0 时不主动刷新');
+  await lazy.upsert(makeAccount({ id: 'z1', expiresAt: Math.floor(Date.now() / 1000) - 100 }));
+  assert.equal(lazy.needsRefresh(lazy.get('z1')), false, '余量为 0 时不主动刷新');
   await pool.remove('r1');
 });
 
@@ -184,6 +198,87 @@ await t('fetchBalance 归一化可用积分与分项', async () => {
   assert.deepEqual(quota.packages.map((p) => p.name), ['每日积分', '奖励积分']);
   assert.equal(pool.get('bal-1').quota.balance, 4200);
   await pool.remove('bal-1');
+});
+
+
+await t('池排序：快过期先花 > 积分高；未勾选的不进池', async () => {
+  const cfg2 = readRaccoonConfig({});
+  const upstream = makeUpstream();
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg2, logger: null, ...paths() });
+  const soon = new Date(Date.now() + 3 * 86400_000).toISOString();
+  await pool.upsert(makeAccount({ id: 'p1', uid: 'p1', quota: { balance: 9000, packages: [{ name: 'x', total: 9000, expiresAt: soon }] } }));
+  await pool.upsert(makeAccount({ id: 'p2', uid: 'p2', quota: { balance: 100, packages: [] } }));
+  await pool.upsert(makeAccount({ id: 'p3', uid: 'p3', inPool: false, quota: { balance: 99999 } }));
+  pool.setPool({ poolEnabled: true });
+  assert.equal(pool.select().id, 'p1', '快过期额度优先花掉');
+  pool.setPool({ poolEnabled: false, selectedId: 'p2' });
+  assert.equal(pool.select().id, 'p2', '池关掉时用当前选用');
+  await pool.remove('p1'); await pool.remove('p2'); await pool.remove('p3');
+});
+
+await t('导入：兼容 platform-accounts（IAM）与本插件导出格式', async () => {
+  const upstream = makeUpstream();
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  const platform = JSON.stringify([{ target: 'raccoon:cn', name: 'IAM 号', priority: 2, credential: { token_kind: 'iam', access_token: 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE4MDEwMjM4NTYsImlzcyI6InhpYW9odWFueGlvbmcuY29tL2lhbSJ9.sig', uid: '8894652', device_id: '11111111-1111-4111-8111-111111111111', machine_os: 'linux', machine_type: 'x64', trusted_device_id: 'td-1' } }]);
+  const out = await pool.importAccounts(platform);
+  assert.equal(out.imported.length, 1);
+  assert.equal(out.failed.length, 0);
+  const account = pool.get('8894652');
+  assert.equal(account.name, 'IAM 号');
+  assert.equal(account.source, 'import-iam');
+  assert.equal(account.device.trustedDeviceId, 'td-1');
+  assert.equal(account.priority, 2);
+  const own = await pool.importAccounts(JSON.stringify({ accounts: [{ id: 'own-1', name: '自带导出', access_token: 'tok-own-1', expires_at: 1900000000 }] }));
+  assert.equal(own.imported.length, 1);
+  await assert.rejects(() => pool.importAccounts('not json'), /JSON/u);
+  await pool.remove('8894652'); await pool.remove('own-1');
+});
+
+await t('桌面端凭据探测：没有文件时给出可读原因', () => {
+  const upstream = makeUpstream();
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  const probe = pool.probeDesktop();
+  assert.equal(typeof probe.ok, 'boolean');
+  if (probe.ok === false) assert.match(probe.reason, /桌面端|auth\.json/u);
+});
+
+await t('签到状态与活动读取走 setting_info / tasks', async () => {
+  const upstream = makeUpstream({
+    jsonHandler: (path) => {
+      if (path.includes('setting_info')) return { code: 0, data: { daily_point_claim: { enabled: true, status: 'claimable', points: 300, business_date_timestamp: 1798387200000 } } };
+      if (path.includes('points/v1/tasks')) return { code: 0, data: { invite: { invite_code: 'abc', register_reward_points: 3000, registered_invitee_count: 2, remaining_reward_invitees: 18 }, new_user_task_states: [{ key: 'desktop_login', status: 'completed' }] } };
+      return { code: 0, data: {} };
+    },
+  });
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  await pool.upsert(makeAccount({ id: 'c1' }));
+  const status = await pool.checkinStatus('c1');
+  assert.equal(status.claimable, true);
+  assert.equal(status.points, 300);
+  const tasks = await pool.fetchTasks('c1');
+  assert.equal(tasks.invite.code, 'abc');
+  assert.equal(tasks.invite.invitedCount, 2);
+  assert.equal(tasks.newUserTasks[0].status, 'completed');
+  await pool.remove('c1');
+});
+
+await t('本机文件 → 凭据库一次性迁移', async () => {
+  const p = paths();
+  // 先往文件里放一个账号（模拟 CLI 注入）
+  const seed = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream: makeUpstream(), getConfig: () => cfg, logger: null, ...p });
+  await seed.upsert(makeAccount({ id: 'mig-1', name: '待迁移' }));
+  // 同样的路径换成「有凭据服务」的空库
+  const store = new Map();
+  const credentials = {
+    async readRecord(key) { return store.get(key); },
+    async modifyRecord(key, mutate) { const next = await mutate(store.get(key)); if (next === undefined) store.delete(key); else store.set(key, next); return next; },
+    async deleteRecord(key) { store.delete(key); },
+  };
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => credentials, upstream: makeUpstream(), getConfig: () => cfg, logger: null, ...p });
+  await pool.load({ force: true });
+  assert.equal(pool.list().length, 1);
+  assert.equal(pool.get('mig-1').name, '待迁移');
+  assert.ok(store.has('dsh-raccoon/pool'), '应写进凭据库');
 });
 
 if (fail.length > 0) {

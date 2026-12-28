@@ -7,6 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Button,
   Card,
@@ -159,6 +160,89 @@ function useGatewayState({ auto = true } = {}) {
   }, [auto, load]);
 
   return { state, error, loading, reload: load };
+}
+
+/** 微信扫码登录：向宿主要二维码，用 qrcode 渲染成图，轮询直到成功。 */
+function QrSection({ onLoggedIn }) {
+  const [session, setSession] = useState(null);
+  const [image, setImage] = useState('');
+  const [status, setStatus] = useState('');
+  const [busy, setBusy] = useState(false);
+  const timer = useRef(null);
+
+  const stop = () => { if (timer.current !== null) { clearInterval(timer.current); timer.current = null; } };
+  useEffect(() => stop, []);
+
+  const refreshImage = useCallback(async (content) => {
+    try {
+      const url = await QRCode.toDataURL(content, { margin: 1, width: 220, errorCorrectionLevel: 'M' });
+      setImage(url);
+    } catch (error) {
+      setStatus(`生成二维码失败：${errText(error)}`);
+    }
+  }, []);
+
+  const start = useCallback(async () => {
+    setBusy(true);
+    setStatus('');
+    try {
+      const out = await api('/login/qr/start', { method: 'POST' });
+      setSession(out);
+      await refreshImage(out.content);
+      setStatus('用微信扫一扫，在小程序里确认登录');
+      stop();
+      timer.current = setInterval(async () => {
+        try {
+          const poll = await api(`/login/qr/poll?sessionId=${encodeURIComponent(out.sessionId)}`);
+          if (poll.status === 'success') {
+            stop();
+            setStatus('登录成功');
+            setSession(null);
+            await onLoggedIn?.();
+          } else if (poll.status === 'expired' || poll.status === 'error' || poll.status === 'unknown') {
+            stop();
+            setStatus(`扫码失败：${poll.message || poll.status}`);
+            setSession(null);
+          } else if (poll.message) {
+            setStatus(poll.message);
+          }
+        } catch (error) {
+          stop();
+          setStatus(`扫码失败：${errText(error)}`);
+        }
+      }, out.pollIntervalMs ?? 2000);
+      timer.current.unref?.();
+    } catch (error) {
+      setStatus(`获取二维码失败：${errText(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [onLoggedIn, refreshImage]);
+
+  return (
+    <SettingsGroup title="微信扫码登录">
+      <SettingsRow
+        title="扫码登录"
+        sub
+        description="向官方要一张服务端签发的二维码，用微信扫并在小程序里确认；大概率拿不到 refresh token，过期需重扫。"
+        control={(
+          <Button size="sm" variant="subtle" loading={busy} onClick={() => { void start(); }}>
+            {session ? '换个二维码' : '获取二维码'}
+          </Button>
+        )}
+      />
+      {session ? (
+        <SettingsRow
+          title="二维码"
+          layout="block"
+          sub
+          description={`${Math.max(0, Math.round((session.expiresAt - Date.now()) / 1000))} 秒内有效`}
+          control={image === '' ? <Text size="sm" tone="muted">正在生成…</Text> : <img src={image} width={220} height={220} alt="微信扫码" />}
+        />
+      ) : null}
+      {status !== '' ? <Notice kind={status.includes('成功') ? 'ok' : status.includes('失败') ? 'error' : 'info'} title={status} /> : null}
+    </SettingsGroup>
+  );
 }
 
 /** 登录面板：浏览器授权 + 手动贴 code 两条路。 */
@@ -340,8 +424,20 @@ function AccountCard({ account, busy, onAction }) {
           </Grid>
         ) : null}
 
+        <Row gap="0.5rem" wrap align="center">
+          <Switch
+            checked={account.inPool !== false}
+            onChange={(next) => onAction(account, next ? 'in-pool' : 'out-pool')}
+            aria-label="参与账号池"
+          />
+          <Text size="sm" tone="muted">参与账号池</Text>
+          {account.source ? <Tag tone="default">{account.source}</Tag> : null}
+        </Row>
+
         <Row gap="0.4rem" wrap>
           <Button size="sm" variant="ghost" loading={busy === 'quota'} onClick={() => onAction(account, 'quota')}>查积分</Button>
+          <Button size="sm" variant="ghost" loading={busy === 'checkin'} onClick={() => onAction(account, 'checkin')}>签到状态</Button>
+          <Button size="sm" variant="ghost" loading={busy === 'bills'} onClick={() => onAction(account, 'bills')}>账单</Button>
           <Button size="sm" variant="ghost" loading={busy === 'refresh'} onClick={() => onAction(account, 'refresh')}>刷新令牌</Button>
           <Button size="sm" variant="ghost" loading={busy === 'heartbeat'} onClick={() => onAction(account, 'heartbeat')}>设备心跳</Button>
           <Button size="sm" variant="ghost" loading={busy === 'models'} onClick={() => onAction(account, 'models')}>刷新模型</Button>
@@ -363,12 +459,65 @@ function AccountCard({ account, busy, onAction }) {
   );
 }
 
-function AccountsTab({ state, error, loading, reload, busyAction, onAction, notice, onLoggedIn }) {
+function AccountsTab({ state, error, loading, reload, busyAction, onAction, notice, onLoggedIn, onPool, onAdoptDesktop, onExport, onImport }) {
   const accounts = state?.accounts ?? [];
   const totals = state?.totals ?? { points: 0, accounts: 0, usable: 0 };
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importResult, setImportResult] = useState('');
   return (
     <Stack gap="0.9rem">
-      <LoginSection state={state} onLoggedIn={onLoggedIn} />
+      <SettingsGroup title="账号池">
+        <SettingsRow
+          title="启用账号池自动选号"
+          sub
+          description="关掉就永远用「当前选用」那个账号；开着只在勾选了「参与账号池」的账号里按 可用 → 快过期先花 → 积分高 → 凭据新 挑。"
+          control={(
+            <Switch
+              checked={state?.pool?.poolEnabled !== false}
+              onChange={(enabled) => onPool({ enabled })}
+              aria-label="启用账号池自动选号"
+            />
+          )}
+        />
+        <SettingsRow
+          title="池内账号"
+          sub
+          description={`${accounts.filter((a) => a.inPool !== false && a.usable !== false).length} 个可路由 / 共 ${accounts.length} 个`}
+          control={(
+            <Row gap="0.4rem" wrap>
+              <Button size="sm" variant="subtle" loading={busyAction === '__adopt'} onClick={() => onAdoptDesktop()}>
+                从桌面端导入
+              </Button>
+              <Button size="sm" variant="subtle" loading={busyAction === '__export'} onClick={() => onExport()}>
+                导出
+              </Button>
+              <Button size="sm" variant="subtle" onClick={() => setImportOpen((open) => !open)}>
+                {importOpen ? '收起导入' : '导入账号'}
+              </Button>
+            </Row>
+          )}
+        />
+        {importOpen ? (
+          <SettingsRow
+            title="粘贴账号 JSON"
+            sub
+            layout="block"
+            description="支持本插件导出、workbuddy2api 的 platform-accounts（含 IAM 令牌），或单个 { access_token }。"
+            control={(
+              <Stack gap="0.4rem">
+                <Textarea rows={5} value={importText} spellCheck={false} placeholder='[{"credential":{"access_token":"..."}}]' onChange={(e) => setImportText(e.target.value)} />
+                <Row gap="0.4rem">
+                  <Button size="sm" variant="primary" loading={busyAction === '__import'} disabled={importText.trim() === ''} onClick={() => onImport()}>
+                    导入
+                  </Button>
+                  {importResult !== '' ? <Text size="sm" tone="muted">{importResult}</Text> : null}
+                </Row>
+              </Stack>
+            )}
+          />
+        ) : null}
+      </SettingsGroup>
 
       <SettingsGroup title="账号池总览">
         <SettingsRow
@@ -822,6 +971,110 @@ function AdvancedTab({ settings }) {
   );
 }
 
+function ActivitiesTab({ state, reload }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const allClaimed = (data?.tasks?.newUserTasks ?? []).every((task) => task.status === 'completed');
+  const load = useCallback(async () => {
+    setBusy(true);
+    try {
+      setData(await api('/activities'));
+      setError('');
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const TASK_LABEL = { register_pack: '注册礼包', desktop_login: '桌面端登录', mobile_login: '移动端登录' };
+  const checkin = data?.checkin;
+  const invite = data?.tasks?.invite;
+
+  return (
+    <Stack gap="0.9rem">
+      <SettingsGroup title="活动">
+        <SettingsRow
+          title="每日签到"
+          sub
+          description={checkin === null || checkin === undefined
+            ? '未取到签到状态'
+            : `${checkin.claimable ? '今天还没领（' + checkin.points + ' 分）' : '今天已领 / 不可领'}${checkin.businessDate ? ' · ' + checkin.businessDate : ''}`}
+          note="官方签到要过阿里云验证码，插件不代点；点右边去官网签到。"
+          noteTone="muted"
+          control={(
+            <Button size="sm" variant="ghost" onClick={() => globalThis.open?.('https://xiaohuanxiong.com/points', '_blank', 'noopener')}>
+              去官网签到
+            </Button>
+          )}
+        />
+        <SettingsRow
+          title="新手任务"
+          sub
+          description={allClaimed ? '全部已完成（注册礼包 / 桌面端登录 / 移动端登录奖励都已领过）' : '有未完成任务，可在官网或客户端里完成'}
+          control={<Button size="sm" variant="subtle" loading={busy} onClick={() => { void load(); }}>刷新</Button>}
+        />
+        {(data?.tasks?.newUserTasks ?? []).length > 0 ? (
+          <SettingsRow
+            title="任务明细"
+            sub
+            layout="block"
+            control={(
+              <Grid gap="0.4rem" minColumn="9rem">
+                {(data.tasks.newUserTasks).map((task) => (
+                  <KeyValueRow
+                    key={task.key}
+                    label={TASK_LABEL[task.key] ?? task.key}
+                    value={task.status === 'completed' ? '已完成' : task.status}
+                  />
+                ))}
+              </Grid>
+            )}
+          />
+        ) : null}
+        {invite ? (
+          <SettingsRow
+            title="邀请好友"
+            sub
+            description={`每邀 1 人 +${invite.rewardPerInvite} 分 · 已邀请 ${invite.invitedCount} 人 · 还剩 ${invite.remainingSlots} 个名额`}
+            note={invite.code ? `邀请码：${invite.code}` : undefined}
+            control={(
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!invite.code}
+                onClick={() => { void navigator.clipboard?.writeText(invite.code).catch(() => null); }}
+              >
+                复制邀请码
+              </Button>
+            )}
+          />
+        ) : null}
+      </SettingsGroup>
+
+      <SettingsGroup title="诊断">
+        <SettingsRow
+          title="账号池"
+          sub
+          description={state?.pool?.poolEnabled === false ? '已关闭自动选号（固定用当前选用）' : '自动选号已开启'}
+          control={(
+            <Text size="sm" mono>{state?.accounts?.length ?? 0} 个账号 / {state?.models?.length ?? 0} 个模型</Text>
+          )}
+        />
+        <SettingsRow
+          title="最近同步"
+          sub
+          description={formatTimeAgo(state?.lastSyncAt)}
+          control={<Button size="sm" variant="ghost" loading={busy} onClick={() => { void reload({ force: true }); void load(); }}>重新拉取</Button>}
+        />
+        {error !== '' ? <Notice kind="error" title={`活动信息读取失败：${error}`} /> : null}
+      </SettingsGroup>
+    </Stack>
+  );
+}
+
 function RaccoonSettingsPage(props) {
   const form = 'form' in props ? props.form : undefined;
   const readOnly = form ? !form.state.writable : false;
@@ -860,6 +1113,55 @@ function RaccoonSettingsPage(props) {
     await reload({ force: true });
   }, [reload]);
 
+  const onPool = useCallback(async (patch) => {
+    try {
+      await api('/pool', { method: 'POST', body: patch });
+      await reload();
+    } catch (e) {
+      setNotice({ kind: 'error', text: `切换账号池失败：${errText(e)}` });
+    }
+  }, [reload]);
+
+  const onAdoptDesktop = useCallback(async () => {
+    setBusyAction('__adopt');
+    try {
+      const out = await api('/accounts/adopt-desktop', { method: 'POST' });
+      setNotice({ kind: 'ok', text: `已从桌面端导入 ${out.account?.name ?? ''}` });
+      await reload({ force: true });
+    } catch (e) {
+      setNotice({ kind: 'error', text: `桌面端导入失败：${errText(e)}` });
+    } finally {
+      setBusyAction('');
+    }
+  }, [reload]);
+
+  const onExport = useCallback(async () => {
+    setBusyAction('__export');
+    try {
+      const out = await api('/accounts/export', { method: 'POST', body: {} });
+      setNotice({ kind: 'ok', text: `已导出 ${out.count} 个账号到 ${out.path}` });
+    } catch (e) {
+      setNotice({ kind: 'error', text: `导出失败：${errText(e)}` });
+    } finally {
+      setBusyAction('');
+    }
+  }, []);
+
+  const onImport = useCallback(async (text, setResult) => {
+    setBusyAction('__import');
+    try {
+      const out = await api('/accounts/import', { method: 'POST', body: { text } });
+      const ok = out.imported?.length ?? 0;
+      const bad = out.failed?.length ?? 0;
+      setResult(`导入成功 ${ok} 个${bad > 0 ? `，失败 ${bad} 个：${out.failed.map((f) => f.message).join('；')}` : ''}`);
+      await reload({ force: true });
+    } catch (e) {
+      setResult(`导入失败：${errText(e)}`);
+    } finally {
+      setBusyAction('');
+    }
+  }, [reload]);
+
   return (
     <SettingsPage title="商汤小浣熊" description="直连小浣熊官方接口，登录与账号都在插件里" readOnly={readOnly}>
       <SettingsTabs
@@ -880,7 +1182,21 @@ function RaccoonSettingsPage(props) {
                 onAction={onAction}
                 notice={notice}
                 onLoggedIn={onLoggedIn}
+                onPool={onPool}
+                onAdoptDesktop={onAdoptDesktop}
+                onExport={onExport}
+                onImport={onImport}
               />
+            ),
+          },
+          {
+            id: 'login',
+            label: '登录',
+            content: (
+              <Stack gap="0.9rem">
+                <LoginSection state={state} onLoggedIn={onLoggedIn} />
+                <QrSection onLoggedIn={onLoggedIn} />
+              </Stack>
             ),
           },
           {
@@ -888,6 +1204,7 @@ function RaccoonSettingsPage(props) {
             label: state?.models?.length ? `模型 (${state.models.length})` : '模型',
             content: <ModelsTab settings={settings} state={state} reload={reload} loading={loading} />,
           },
+          { id: 'activities', label: '活动与诊断', content: <ActivitiesTab state={state} reload={reload} /> },
           { id: 'advanced', label: '高级设置', content: <AdvancedTab settings={settings} /> },
         ]}
       />

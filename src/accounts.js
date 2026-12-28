@@ -47,14 +47,26 @@ function createFileStore(filePath = path.join(os.homedir(), '.dsh', 'raccoon-acc
 
 /** 账号记录 → 面板安全视图（绝不带令牌）。 */
 export function toAccountView(account) {
+  const expiresInSec = account.expiresAt ? Math.max(0, account.expiresAt - Math.floor(Date.now() / 1000)) : 0;
+  const usable = account.disabled !== true && expiresInSec > 0 && !account.coolUntil;
+  const reason = account.disabled ? '已停用'
+    : expiresInSec <= 0 ? '令牌已过期，需重新登录'
+      : account.coolUntil ? '冷却中'
+        : account.lastError ? account.lastError : '';
   return {
     id: account.id,
     name: account.name || account.uid || account.id,
     uid: account.uid || '',
     orgCode: account.orgCode || '',
+    source: account.source || 'login',
+    inPool: account.inPool !== false,
+    priority: account.priority ?? 0,
+    groups: Array.isArray(account.groups) ? account.groups : [],
+    usable,
+    reason,
     disabled: account.disabled === true,
     expiresAt: account.expiresAt ?? 0,
-    expiresInSec: account.expiresAt ? Math.max(0, account.expiresAt - Math.floor(Date.now() / 1000)) : 0,
+    expiresInSec,
     hasRefreshToken: typeof account.refreshToken === 'string' && account.refreshToken !== '',
     iam: isIamToken(account.accessToken),
     createdAt: account.createdAt ?? 0,
@@ -80,8 +92,37 @@ export function toAccountView(account) {
  * @param deps.getConfig 读取夹取后的配置
  * @param deps.logger
  */
-export function createAccountPool({ getDshCredentials, upstream, getConfig, logger }) {
-  const fileStore = createFileStore();
+export function createAccountPool({
+  getDshCredentials,
+  upstream,
+  getConfig,
+  logger,
+  statePath = path.join(os.homedir(), '.dsh', 'dsh-raccoon-state.json'),
+  filePath = path.join(os.homedir(), '.dsh', 'raccoon-accounts.json'),
+}) {
+  const fileStore = createFileStore(filePath);
+  /** 插件状态：池开关与「当前选用」账号（不进凭据库，纯界面偏好）。 */
+  let state = { poolEnabled: true, selectedId: '' };
+  const readState = () => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (parsed !== null && typeof parsed === 'object') state = { ...state, ...parsed };
+    } catch {
+      /* 首次运行 */
+    }
+    return state;
+  };
+  const writeState = (patch) => {
+    state = { ...state, ...patch };
+    try {
+      fs.mkdirSync(path.dirname(statePath), { recursive: true });
+      fs.writeFileSync(statePath, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+    } catch (error) {
+      logger?.warn?.(`dsh-raccoon: 写插件状态失败：${error?.message ?? error}`);
+    }
+    return state;
+  };
+  readState();
   let accounts = [];
   let loaded = false;
   let loadPromise = null;
@@ -116,6 +157,19 @@ export function createAccountPool({ getDshCredentials, upstream, getConfig, logg
     if (loadPromise !== null) return loadPromise;
     loadPromise = (async () => {
       const pool = await readPool();
+      const fromCredentials = Array.isArray(pool.accounts) ? pool.accounts : [];
+      // 凭据库里还没有账号、但本机文件里有（CLI 注入 / 旧版回落），一次性迁移进凭据库。
+      if (fromCredentials.length === 0 && (getDshCredentials?.() ?? null) !== null) {
+        const fileData = fileStore.read();
+        const staged = Array.isArray(fileData.accounts) ? fileData.accounts : [];
+        if (staged.length > 0) {
+          accounts = staged.map((account) => ({ ...account, device: normalizeDeviceProfile(account.device) }));
+          await writePool({ version: 1, accounts });
+          loaded = true;
+          logger?.info?.(`dsh-raccoon: 已把本机文件里的 ${staged.length} 个账号迁入 DSH 凭据库`);
+          return accounts;
+        }
+      }
       accounts = (Array.isArray(pool.accounts) ? pool.accounts : [])
         .filter((account) => account !== null && typeof account === 'object' && typeof account.id === 'string' && account.id !== '')
         .map((account) => ({ ...account, device: normalizeDeviceProfile(account.device) }));
@@ -178,22 +232,60 @@ export function createAccountPool({ getDshCredentials, upstream, getConfig, logg
     return accounts[index];
   }
 
-  /** 选一个可用账号（跳过 disabled / 传进来的 exclude）。 */
+  /** 账号是否此刻能发请求（令牌未过期、未停用、不在冷却）。 */
+  function usableOf(account) {
+    const expiresInSec = account.expiresAt ? account.expiresAt - Math.floor(Date.now() / 1000) : 0;
+    return account.disabled !== true && expiresInSec > 0 && !account.coolUntil;
+  }
+
+  /**
+   * 选一个可用账号。
+   *
+   * 排序（依次比较）：可用 → 30 天内到期的额度先花 → 积分高 → 凭据新 → 优先级。
+   * 池开关关着时永远用「当前选用」；开了就只在勾选了 inPool 的账号里挑。
+   */
   function select({ exclude = [] } = {}) {
     const cfg = getConfig();
-    const usable = accounts.filter((account) => !account.disabled && !exclude.includes(account.id));
-    if (usable.length === 0) return undefined;
-    switch (cfg.accounts.autoSelect) {
-      case 'first':
-        return usable[0];
-      case 'least-used': {
-        return usable.reduce((best, account) => ((account.lastUsedAt ?? 0) < (best.lastUsedAt ?? 0) ? account : best), usable[0]);
-      }
-      default: {
-        roundRobin = (roundRobin + 1) % usable.length;
-        return usable[roundRobin];
-      }
+    const alive = accounts.filter((account) => usableOf(account) && !exclude.includes(account.id));
+    if (alive.length === 0) return undefined;
+    if (!state.poolEnabled) {
+      const chosen = alive.find((account) => account.id === state.selectedId);
+      return chosen ?? alive[0];
     }
+    const candidates = alive.filter((account) => account.inPool !== false);
+    const poolList = candidates.length > 0 ? candidates : alive;
+    const horizon = Date.now() + 30 * 24 * 3600_000;
+    const ranked = [...poolList].sort((left, right) => {
+      const leftExpiring = nearestExpiryMs(left) !== undefined && nearestExpiryMs(left) <= horizon;
+      const rightExpiring = nearestExpiryMs(right) !== undefined && nearestExpiryMs(right) <= horizon;
+      if (leftExpiring !== rightExpiring) return leftExpiring ? -1 : 1;
+      if (leftExpiring && rightExpiring) return (nearestExpiryMs(left) ?? 0) - (nearestExpiryMs(right) ?? 0);
+      const leftCredits = left.quota?.balance;
+      const rightCredits = right.quota?.balance;
+      const leftKnown = typeof leftCredits === 'number';
+      const rightKnown = typeof rightCredits === 'number';
+      if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
+      if (leftKnown && rightKnown && leftCredits !== rightCredits) return rightCredits - leftCredits;
+      if ((right.priority ?? 0) !== (left.priority ?? 0)) return (right.priority ?? 0) - (left.priority ?? 0);
+      return (right.expiresAt ?? 0) - (left.expiresAt ?? 0);
+    });
+    if (cfg.accounts.autoSelect === 'least-used') {
+      return ranked.reduce((best, account) => ((account.lastUsedAt ?? 0) < (best.lastUsedAt ?? 0) ? account : best), ranked[0]);
+    }
+    if (cfg.accounts.autoSelect === 'round-robin') {
+      const chosen = ranked[roundRobin % ranked.length];
+      roundRobin = (roundRobin + 1) % ranked.length;
+      return chosen;
+    }
+    return ranked[0];
+  }
+
+  /** 最近到期的一份额度时间（毫秒），没有则 undefined。 */
+  function nearestExpiryMs(account) {
+    const ends = (account.quota?.packages ?? [])
+      .map((item) => (item.expiresAt ? Date.parse(item.expiresAt) : NaN))
+      .filter((value) => Number.isFinite(value));
+    return ends.length === 0 ? undefined : Math.min(...ends);
   }
 
   async function markUsed(id) {
@@ -218,7 +310,9 @@ export function createAccountPool({ getDshCredentials, upstream, getConfig, logg
     const expiresAt = Number(account.expiresAt ?? 0);
     if (!Number.isFinite(expiresAt) || expiresAt <= 0) return false;
     const margin = (cfg.accounts.refreshBeforeExpiryMinutes ?? 0) * 60;
-    return expiresAt - Math.floor(Date.now() / 1000) <= Math.max(margin, 0);
+    // 余量配成 0 表示「不主动刷新」，只在收到 401 时按需刷新。
+    if (margin <= 0) return false;
+    return expiresAt - Math.floor(Date.now() / 1000) <= margin;
   }
 
   /** 刷新令牌（单飞：同一账号并发只打一次）。 */
@@ -453,10 +547,238 @@ export function createAccountPool({ getDshCredentials, upstream, getConfig, logg
     };
   }
 
+  /** 读本机小浣熊桌面端的登录态（`~/.box-agent/config/auth.json`）。 */
+  function probeDesktop() {
+    const dir = process.env.BOX_AGENT_CONFIG_DIR?.trim();
+    const explicit = process.env.RACCOON_AUTH_FILE?.trim();
+    const candidates = [
+      explicit,
+      dir ? path.join(dir, 'auth.json') : undefined,
+      path.join(os.homedir(), '.box-agent', 'config', 'auth.json'),
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      try {
+        const raw = fs.readFileSync(candidate, 'utf8');
+        const doc = JSON.parse(raw);
+        const data = doc?.data ?? doc;
+        const accessToken = String(data?.access_token ?? data?.accessToken ?? '').trim();
+        if (accessToken === '') {
+          return { ok: false, path: candidate, reason: 'auth.json 里没有 access_token' };
+        }
+        return {
+          ok: true,
+          path: candidate,
+          credential: {
+            accessToken,
+            refreshToken: String(data?.refresh_token ?? data?.refreshToken ?? ''),
+            expiresAt: Number(data?.expires_at ?? 0) || tokenExpiry(accessToken),
+          },
+        };
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        return { ok: false, path: candidate, reason: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    return { ok: false, path: candidates[0] ?? '', reason: '没有找到桌面端 auth.json（装过并登录过小浣熊客户端才会生成）' };
+  }
+
+  /** 把桌面端登录态收进池子。 */
+  async function adoptDesktop() {
+    const probe = probeDesktop();
+    if (probe.ok !== true) return probe;
+    const cfg = getConfig();
+    const infoPayload = await upstream.json(ENDPOINTS.userInfo, {
+      headers: desktopHeaders({ token: probe.credential.accessToken }),
+      timeoutMs: cfg.timeouts.catalogMs,
+      secrets: [probe.credential.accessToken],
+    });
+    const info = parseUserInfo(infoPayload?.data);
+    const account = await upsert({
+      id: info.uid || `desktop-${probe.credential.accessToken.slice(-8)}`,
+      uid: info.uid,
+      name: info.name || '桌面端账号',
+      orgCode: info.orgCode,
+      accessToken: probe.credential.accessToken,
+      refreshToken: probe.credential.refreshToken,
+      expiresAt: probe.credential.expiresAt || tokenExpiry(probe.credential.accessToken),
+      device: normalizeDeviceProfile({ trustedDeviceId: info.trustedDeviceId }),
+      source: 'desktop',
+      inPool: true,
+      createdAt: Math.floor(Date.now() / 1000),
+      lastRefreshAt: Math.floor(Date.now() / 1000),
+    });
+    await fetchBalance(account.id).catch(() => null);
+    return { ok: true, path: probe.path, account: toAccountView(account) };
+  }
+
+  /** 读每日签到状态（官方 setting_info 里的 daily_point_claim）。 */
+  async function checkinStatus(id) {
+    const account = id === undefined ? await acquire() : get(id);
+    if (account === undefined) throw new UpstreamError('账号不存在', { code: UPSTREAM_CODE.INVALID_REQUEST });
+    const cfg = getConfig();
+    const payload = await upstream.json(ENDPOINTS.settingInfo, {
+      headers: { ...desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }), accept: 'application/json', 'x-raccoon-language': 'zh-CN' },
+      timeoutMs: cfg.timeouts.catalogMs,
+      secrets: [account.accessToken],
+    });
+    const claim = payload?.data?.daily_point_claim ?? null;
+    return {
+      status: claim?.status ?? 'unknown',
+      points: Number(claim?.points ?? 0),
+      enabled: claim?.enabled !== false,
+      claimable: claim?.status === 'claimable',
+      businessDate: claim?.business_date_timestamp ? new Date(claim.business_date_timestamp).toISOString().slice(0, 10) : '',
+    };
+  }
+
+  /** 积分账单（用于看今日是否已入账、最近消耗）。 */
+  async function fetchBills(id, limit = 30) {
+    const account = id === undefined ? await acquire() : get(id);
+    if (account === undefined) return [];
+    const cfg = getConfig();
+    const payload = await upstream.json(ENDPOINTS.bills, {
+      headers: desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }),
+      timeoutMs: cfg.timeouts.catalogMs,
+      secrets: [account.accessToken],
+    });
+    const items = Array.isArray(payload?.data?.items) ? payload.data.items : [];
+    return items.slice(0, limit).map((item) => ({
+      id: item.bill_id ?? '',
+      points: Number(item.points ?? 0),
+      event: item.event_name ?? '',
+      createdAt: item.created_at ?? '',
+      type: item.biz_type ?? '',
+    }));
+  }
+
+  /** 活动中心：初始化任务 / 邀请 / 每日签到。 */
+  async function fetchTasks(id) {
+    const account = id === undefined ? await acquire() : get(id);
+    if (account === undefined) return null;
+    const cfg = getConfig();
+    const payload = await upstream.json(ENDPOINTS.tasks, {
+      headers: desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }),
+      timeoutMs: cfg.timeouts.catalogMs,
+      secrets: [account.accessToken],
+    });
+    const data = payload?.data ?? {};
+    const invite = data.invite ?? {};
+    return {
+      invite: {
+        code: invite.invite_code ?? '',
+        grantedPoints: Number(invite.granted_points ?? 0),
+        rewardPerInvite: Number(invite.register_reward_points ?? 0),
+        invitedCount: Number(invite.registered_invitee_count ?? 0),
+        remainingSlots: Number(invite.remaining_reward_invitees ?? 0),
+      },
+      newUserTasks: Array.isArray(data.new_user_task_states)
+        ? data.new_user_task_states.map((item) => ({ key: item.key ?? '', status: item.status ?? '' }))
+        : [],
+      inviteeTasks: Array.isArray(data.invitee_task_states) ? data.invitee_task_states : [],
+    };
+  }
+
+  /** 设置池开关 / 当前选用。 */
+  function setPool(patch) {
+    return writeState(patch);
+  }
+
+  /** 导出账号（含令牌，仅写本机文件，返回路径与脱敏预览）。 */
+  async function exportAccounts(ids) {
+    const picked = accounts.filter((account) => ids.includes(account.id));
+    const dir = path.join(os.homedir(), '.dsh', 'raccoon-exports');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, `raccoon-accounts-${Date.now()}.json`);
+    const body = {
+      version: 1,
+      exportedAt: Math.floor(Date.now() / 1000),
+      accounts: picked.map((account) => ({
+        id: account.id,
+        uid: account.uid,
+        name: account.name,
+        orgCode: account.orgCode,
+        access_token: account.accessToken,
+        refresh_token: account.refreshToken,
+        expires_at: account.expiresAt,
+        device: account.device,
+        source: account.source,
+      })),
+    };
+    fs.writeFileSync(file, `${JSON.stringify(body, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    return { path: file, count: picked.length };
+  }
+
+  /**
+   * 导入账号。同时兼容三种形状：
+   *  - 本插件导出（accounts[].access_token）
+   *  - workbuddy2api 的 platform-accounts（[].credential.access_token，含 iam 令牌）
+   *  - 单个 { access_token }
+   */
+  async function importAccounts(input) {
+    const text = typeof input === 'string' ? input : JSON.stringify(input);
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      throw new UpstreamError(`导入内容不是合法 JSON：${error instanceof Error ? error.message : String(error)}`, { code: UPSTREAM_CODE.INVALID_REQUEST });
+    }
+    const rows = Array.isArray(parsed) ? parsed
+      : Array.isArray(parsed?.accounts) ? parsed.accounts
+        : [parsed];
+    const imported = [];
+    const failed = [];
+    for (const row of rows) {
+      try {
+        const credential = row?.credential ?? row;
+        const accessToken = String(credential?.access_token ?? credential?.accessToken ?? '').trim();
+        if (accessToken === '') throw new Error('缺少 access_token');
+        const device = normalizeDeviceProfile({
+          deviceId: credential?.device_id ?? row?.device?.deviceId,
+          os: credential?.machine_os ?? row?.device?.os,
+          arch: credential?.machine_type ?? row?.device?.arch,
+          osVersion: credential?.os_version ?? row?.device?.osVersion,
+          hostname: credential?.machine_hostname ?? row?.device?.hostname,
+          trustedDeviceId: credential?.trusted_device_id ?? row?.device?.trustedDeviceId,
+        });
+        const account = await upsert({
+          id: String(credential?.uid ?? row?.uid ?? row?.id ?? '').trim() || `import-${accessToken.slice(-8)}`,
+          uid: String(credential?.uid ?? row?.uid ?? '').trim(),
+          name: String(row?.name ?? credential?.name ?? '').trim() || '导入账号',
+          orgCode: String(row?.orgCode ?? '').trim(),
+          accessToken,
+          refreshToken: String(credential?.refresh_token ?? credential?.refreshToken ?? '').trim(),
+          expiresAt: Number(credential?.expires_at ?? credential?.expiresAt ?? 0) || tokenExpiry(accessToken),
+          device,
+          source: row?.source ?? (credential?.token_kind === 'iam' ? 'import-iam' : 'import'),
+          inPool: row?.inPool !== false,
+          priority: Number(row?.priority ?? 0) || 0,
+          groups: Array.isArray(row?.groups) ? row.groups : [],
+          createdAt: Math.floor(Date.now() / 1000),
+          lastRefreshAt: Math.floor(Date.now() / 1000),
+        });
+        imported.push(toAccountView(account));
+      } catch (error) {
+        failed.push({ name: row?.name ?? '', message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return { imported, failed };
+  }
+
   return {
     load,
     list,
     get,
+    readState,
+    writeState,
+    setPool,
+    adoptDesktop,
+    probeDesktop,
+    checkinStatus,
+    fetchBills,
+    fetchTasks,
+    exportAccounts,
+    importAccounts,
+    usableOf,
     upsert,
     remove,
     update,

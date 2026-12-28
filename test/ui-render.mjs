@@ -167,28 +167,32 @@ const clickTab = async (label) => {
 
 await t('渲染三标签设置页（账号与额度 / 模型 / 高级设置）', () => {
   assert.match(text(), /商汤小浣熊/u);
-  for (const label of ['账号与额度', '模型', '高级设置']) {
+  for (const label of ['账号与额度', '登录', '模型', '活动与诊断', '高级设置']) {
     assert.ok(text().includes(label), `缺少标签：${label}`);
   }
   assert.ok(host.innerHTML.includes('role="tablist"'));
 });
 
-await t('账号页有登录入口与账号卡片，并请求过 /state', () => {
+await t('账号页有池开关、账号卡片与导入导出，并请求过 /state', () => {
   assert.ok(requests.some((url) => url.endsWith('/plugins/dsh-raccoon/state')), requests.join(','));
-  assert.match(text(), /登录小浣熊账号/u);
-  assert.match(text(), /开始登录|添加另一个账号/u);
+  assert.match(text(), /账号池/u);
+  assert.match(text(), /启用账号池自动选号/u);
+  assert.match(text(), /从桌面端导入/u);
   assert.match(text(), /小浣熊 A/u);
   assert.match(text(), /可用积分[\s\S]{0,80}4200/u);
-  assert.match(text(), /账号池总览/u);
 });
 
-await t('点开始登录会打 /login/start 并显示授权地址', async () => {
+await t('登录页有网页授权与扫码两条路，点开始登录会打 /login/start', async () => {
+  await clickTab('登录');
+  assert.match(text(), /登录小浣熊账号/u);
+  assert.match(text(), /微信扫码登录/u);
   const button = [...host.querySelectorAll('button')].find((node) => /开始登录|添加另一个账号/u.test(node.textContent ?? ''));
   assert.ok(button, '找不到登录按钮');
   button.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-  await settle(260);
+  await settle(280);
   assert.ok(requests.some((url) => url.endsWith('/login/start')), requests.slice(-4).join(','));
   assert.match(text(), /等待浏览器授权|授权地址/u);
+  await clickTab('账号与额度');
 });
 
 await t('账号操作按钮会打对应路由', async () => {

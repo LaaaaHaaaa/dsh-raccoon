@@ -21,7 +21,9 @@ import {
   isIamToken,
   normalizeDeviceProfile,
   parseUserInfo,
+  qrContentOf,
   tokenExpiry,
+  webHeaders,
 } from './upstream.js';
 import { UPSTREAM_CODE, UpstreamError, redact } from './http.js';
 
@@ -287,7 +289,131 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
     return true;
   }
 
-  return { start, poll, submitCode, cancel, sessions };
+  /** —— 微信扫码登录 —— */
+  const qrSessions = new Map();
+
+  /** 发起扫码：向 IAM 要服务端签发的二维码。 */
+  async function startQr() {
+    const cfg = getConfig();
+    const payload = await upstream.json(ENDPOINTS.qrCreate, {
+      method: 'POST',
+      headers: webHeaders(),
+      body: {},
+      timeoutMs: cfg.timeouts.catalogMs,
+    });
+    const data = payload?.data ?? {};
+    const code = String(data.qrcode_code ?? '').trim();
+    const scanPath = String(data.scan_path ?? '').trim();
+    if (code === '' || scanPath === '' || !scanPath.startsWith('/')) {
+      throw new UpstreamError('上游返回了无效的扫码地址', { code: UPSTREAM_CODE.INVALID_RESPONSE });
+    }
+    const sessionId = crypto.randomUUID();
+    const expiresInSec = Number(data.expires_in ?? 300) || 300;
+    const session = {
+      id: sessionId,
+      code,
+      content: qrContentOf(scanPath, code, cfg.baseUrl),
+      expiresAt: Date.now() + expiresInSec * 1000,
+      pollIntervalMs: Math.min(10_000, Math.max(1_000, Number(data.poll_interval ?? 2) * 1000)),
+      status: 'pending',
+      message: '',
+      account: null,
+    };
+    qrSessions.set(sessionId, session);
+    logger?.info?.(`dsh-raccoon: 已创建扫码会话 ${sessionId.slice(0, 8)}（${expiresInSec}s）`);
+    return { sessionId, content: session.content, expiresAt: session.expiresAt, pollIntervalMs: session.pollIntervalMs };
+  }
+
+  /** 轮询扫码状态；成功时把令牌收进账号池。 */
+  async function pollQr(sessionId) {
+    const session = qrSessions.get(String(sessionId ?? ''));
+    if (session === undefined) return { status: 'unknown', message: '扫码会话不存在或已过期', account: null };
+    if (session.status === 'success' || session.status === 'error' || session.status === 'expired') {
+      return { status: session.status, message: session.message, account: session.account };
+    }
+    if (Date.now() > session.expiresAt) {
+      session.status = 'expired';
+      session.message = '二维码已过期，请重新获取';
+      return { status: session.status, message: session.message, account: null };
+    }
+    const cfg = getConfig();
+    let payload;
+    try {
+      payload = await upstream.json(ENDPOINTS.qrPoll, {
+        method: 'POST',
+        headers: webHeaders(),
+        body: { qrcode_code: session.code },
+        timeoutMs: cfg.timeouts.catalogMs,
+      });
+    } catch (error) {
+      // 一次抖动不能杀死正在进行的扫码。
+      return { status: 'pending', message: error instanceof Error ? error.message : String(error), account: null };
+    }
+    const data = payload?.data ?? {};
+    const status = String(data.status ?? '');
+    if (status === 'success') {
+      const accessToken = String(data.access_token ?? '').replace(/^Bearer\s+/i, '').trim();
+      if (accessToken === '') {
+        session.status = 'error';
+        session.message = '扫码成功但响应里没有访问令牌';
+        return { status: session.status, message: session.message, account: null };
+      }
+      try {
+        const account = await finishWithToken(accessToken, String(data.refresh_token ?? ''), { source: 'qr' });
+        session.status = 'success';
+        session.account = account;
+        logger?.info?.(`dsh-raccoon: 扫码登录成功 ${account?.name ?? ''}`);
+      } catch (error) {
+        session.status = 'error';
+        session.message = error instanceof Error ? error.message : String(error);
+      }
+      return { status: session.status, message: session.message, account: session.account };
+    }
+    if (status === 'canceled') {
+      session.status = 'error';
+      session.message = '你在手机上取消了这次授权';
+      return { status: session.status, message: session.message, account: null };
+    }
+    return { status: 'pending', message: status === 'logging' ? '已扫码，等待确认' : '', account: null };
+  }
+
+  /** 拿一个 access token 完成「取用户信息 → 绑设备 → 领积分 → 入池」。 */
+  async function finishWithToken(accessToken, refreshToken, { source = 'login', device = undefined } = {}) {
+    const cfg = getConfig();
+    const infoPayload = await upstream.json(ENDPOINTS.userInfo, {
+      headers: desktopHeaders({ token: accessToken }),
+      timeoutMs: cfg.timeouts.catalogMs,
+      secrets: [accessToken],
+    });
+    const info = parseUserInfo(infoPayload?.data);
+    if (info.uid === '') throw new UpstreamError('用户信息缺少账号 id', { code: UPSTREAM_CODE.INVALID_RESPONSE });
+    const account = await pool.upsert({
+      id: info.uid,
+      uid: info.uid,
+      name: info.name || `小浣熊 ${info.uid.slice(-6)}`,
+      orgCode: info.orgCode,
+      avatar: info.avatar,
+      accessToken,
+      refreshToken,
+      expiresAt: tokenExpiry(accessToken) || Math.floor(Date.now() / 1000) + 3_600,
+      device: normalizeDeviceProfile({ ...(device ?? {}), trustedDeviceId: info.trustedDeviceId }),
+      source,
+      inPool: true,
+      createdAt: Math.floor(Date.now() / 1000),
+      lastRefreshAt: Math.floor(Date.now() / 1000),
+      lastError: '',
+      grantedDesktop: false,
+      iam: isIamToken(accessToken),
+    });
+    if (!isIamToken(accessToken)) {
+      await pool.bindDevice(account.id).catch(() => undefined);
+    }
+    await pool.grantDesktopPoints(account.id).catch(() => null);
+    await pool.fetchBalance(account.id).catch(() => null);
+    return pool.views().find((view) => view.id === account.id) ?? null;
+  }
+
+  return { start, poll, submitCode, cancel, sessions, startQr, pollQr, finishWithToken };
 }
 
 function escapeHtml(text) {

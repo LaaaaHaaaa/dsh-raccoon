@@ -1,8 +1,8 @@
 {
   "name": "dsh-raccoon",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
-  "description": "商汤小浣熊（SenseTime Raccoon）的 DeepSeek Harness 模型提供方：插件内登录、账号池、直连官方接口，提供模型目录、思考档位、图片输入、积分额度面板与设备保活",
+  "description": "商汤小浣熊（SenseTime Raccoon）的 DeepSeek Harness 模型提供方：插件内登录（网页授权/微信扫码/桌面端导入）、显式勾选的账号池、活动与积分面板，直连官方接口",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/LaaaaHaaaa/dsh-raccoon.git"
@@ -39,7 +39,8 @@
     "raccoon",
     "商汤小浣熊",
     "model-provider",
-    "xiaohuanxiong"
+    "xiaohuanxiong",
+    "account-pool"
   ],
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.2.0",
@@ -85,6 +86,7 @@
   },
   "license": "MIT",
   "dependencies": {
+    "qrcode": "^1.5.4",
     "undici": "^8.14.1"
   }
 }
