@@ -450,6 +450,24 @@ export function createRaccoonRoutesHandler(deps) {
         }));
         return true;
       }
+      if (method === 'POST' && sub === '/checkin/batch-skip') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const out = deps.autoCheckin?.skipCommunityAccount?.(String(body.taskId || ''), String(body.accountId || ''));
+        sendJson(res, out?.ok === false ? 400 : 200, out || { ok: false, message: '后台打卡模块未挂载' });
+        return true;
+      }
+      if (method === 'POST' && sub === '/checkin/batch-cancel') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const out = deps.autoCheckin?.cancelCommunityBatch?.(String(body.taskId || ''));
+        sendJson(res, out?.ok === false ? 400 : 200, out || { ok: false, message: '后台打卡模块未挂载' });
+        return true;
+      }
+      if (method === 'POST' && sub === '/checkin/batch-dismiss') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const out = deps.autoCheckin?.dismissCommunityBatch?.(String(body.taskId || ''), String(body.accountId || ''));
+        sendJson(res, 200, out || { ok: true });
+        return true;
+      }
       if (method === 'GET' && sub === '/checkin/batch-status') {
         const tid = queryOf(req.url).get('taskId') || '';
         sendJson(res, 200, { ok: true, task: deps.autoCheckin?.getCommunityBatch?.(tid) ?? null });

@@ -207,11 +207,15 @@ export async function runHeadlessCommunityForAccount(account, activityCode = '20
   timeoutMs = 180_000,
   precheckModel = true,
   onStage,
+  signal = undefined,
 } = {}) {
   const code = String(activityCode || '2026-winter');
   const report = (stage, message, extra = {}) => {
     try { onStage?.({ stage, message, at: Date.now(), ...extra }); } catch {}
   };
+
+  const checkAborted = () => Boolean(signal?.aborted);
+  if (checkAborted()) return { ok: false, skipped: true, cancelled: true, stage: 'skipped', message: '已跳过' };
 
   report('precheck', '正在检查今日打卡状态与活动案例…');
   const info = await probeActivity(account.accessToken, baseUrl, code, account.device?.deviceId || '').catch((e) => ({
@@ -251,6 +255,7 @@ export async function runHeadlessCommunityForAccount(account, activityCode = '20
     return { ok: false, engine: 'headless', message: '今日无可用活动案例' };
   }
 
+  if (checkAborted()) return { ok: false, skipped: true, cancelled: true, stage: 'skipped', message: '已跳过' };
   report('launching', '正在启动后台隔离会话引擎…');
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), `rc-hc-${account.id}-`));
   const cfgDir = path.join(fakeHome, '.box-agent', 'config');
@@ -291,6 +296,13 @@ export async function runHeadlessCommunityForAccount(account, activityCode = '20
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: true,
     });
+    const killChild = () => {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+    };
+    if (signal) {
+      if (signal.aborted) killChild();
+      signal.addEventListener('abort', killChild, { once: true });
+    }
     // stderr 读取摘要但不让它涨爆内存
     let stderrTail = '';
     child.stderr.setEncoding('utf8');
@@ -349,7 +361,7 @@ export async function runHeadlessCommunityForAccount(account, activityCode = '20
     }, timeoutMs).then((r) => ({ ok: true, r }), (e) => ({ ok: false, err: e }));
 
     const startPoll = Date.now();
-    while (Date.now() - startPoll < timeoutMs + 20_000) {
+    while (Date.now() - startPoll < timeoutMs + 20_000 && !checkAborted()) {
       const doneOrTimeout = await Promise.race([
         promptPromise.then((r) => ({ finished: true, result: r })),
         new Promise((res) => setTimeout(() => res({ finished: false }), 2500)),
@@ -370,6 +382,10 @@ export async function runHeadlessCommunityForAccount(account, activityCode = '20
     }
 
     // 若提前拿到成功回执，取消剩余模型生成，直接收尾
+    if (checkAborted()) {
+      return { ok: false, skipped: true, cancelled: true, stage: 'skipped', message: '已跳过该账号' };
+    }
+
     if (settledEarly) {
       try { client.rpc('session/cancel', { sessionId }); } catch {}
       report('done', `打卡成功（回执 ${settledEarly.receipt_id || ''}）`, { receiptId: settledEarly.receipt_id });
@@ -467,14 +483,19 @@ export function createHeadlessBatchRunner({ getConfig, logger, pool } = {}) {
 
   function toPublicTask(t) {
     if (!t) return null;
+    const list = Object.values(t.items);
+    const doneList = list.filter((x) => x.done);
     return {
       taskId: t.taskId,
       status: t.status,
       startedAt: t.startedAt,
       finishedAt: t.finishedAt,
-      total: Object.keys(t.items).length,
-      completedCount: Object.values(t.items).filter((x) => x.done).length,
-      items: Object.values(t.items).map((it) => ({
+      total: list.length,
+      completedCount: doneList.length,
+      okCount: doneList.filter((x) => x.ok).length,
+      skippedCount: doneList.filter((x) => !x.ok && (x.skipped || x.stage === 'skipped' || x.skippedManually)).length,
+      failCount: doneList.filter((x) => !x.ok && !(x.skipped || x.stage === 'skipped' || x.skippedManually)).length,
+      items: list.map((it) => ({
         accountId: it.accountId,
         label: it.label,
         phone: it.phone,
@@ -482,6 +503,8 @@ export function createHeadlessBatchRunner({ getConfig, logger, pool } = {}) {
         message: it.message,
         done: it.done,
         ok: it.ok,
+        skipped: Boolean(it.skipped || it.skippedManually),
+        canSkip: !it.done,
         startedAt: it.startedAt,
         finishedAt: it.finishedAt,
         durationMs: (it.finishedAt || Date.now()) - it.startedAt,
@@ -489,27 +512,56 @@ export function createHeadlessBatchRunner({ getConfig, logger, pool } = {}) {
     };
   }
 
-  async function executeOne(account, activityCode, taskItem, timeoutMs) {
+  async function executeOne(account, activityCode, taskItem, timeoutMs, task) {
     const t0 = Date.now();
+    const controller = new AbortController();
+    taskItem.abortController = controller;
     taskItem.done = false;
     taskItem.ok = undefined;
+    taskItem.skipped = false;
     taskItem.startedAt = taskItem.startedAt || t0;
+
+    // 排队中就被跳过
+    if (taskItem.skippedManually) {
+      taskItem.finishedAt = Date.now();
+      taskItem.done = true;
+      taskItem.ok = false;
+      taskItem.skipped = true;
+      taskItem.stage = 'skipped';
+      taskItem.message = '已手动跳过';
+      return { ok: false, skipped: true, message: '已手动跳过' };
+    }
+
     const out = await runHeadlessCommunityForAccount(account, activityCode, {
       baseUrl: getConfig().baseUrl || 'https://xiaohuanxiong.com',
       logger,
       timeoutMs,
+      signal: controller.signal,
       onStage: ({ stage, message }) => {
+        if (taskItem.skippedManually) return;
         taskItem.stage = stage;
         taskItem.message = message;
       },
     }).catch((e) => ({ ok: false, message: String(e?.message || e) }));
+
+    taskItem.abortController = null;
     taskItem.finishedAt = Date.now();
     taskItem.durationMs = taskItem.finishedAt - taskItem.startedAt;
     taskItem.done = true;
-    taskItem.ok = out.ok === true;
-    taskItem.stage = out.ok ? 'done' : (out.skipped || out.precheckFailed ? 'skipped' : 'failed');
-    taskItem.message = out.message || (out.ok ? '打卡成功' : '打卡未完成');
     taskItem.result = out;
+
+    if (taskItem.skippedManually || out.cancelled) {
+      taskItem.ok = false;
+      taskItem.skipped = true;
+      taskItem.stage = 'skipped';
+      taskItem.message = out.cancelled && out.message !== '已跳过' ? out.message : '已跳过';
+    } else {
+      const isSkip = Boolean(out.skipped || out.precheckFailed);
+      taskItem.ok = out.ok === true;
+      taskItem.skipped = isSkip && !out.ok;
+      taskItem.stage = out.ok ? 'done' : (isSkip ? 'skipped' : 'failed');
+      taskItem.message = out.message || (out.ok ? '打卡成功' : '打卡未完成');
+    }
     return out;
   }
 
@@ -518,69 +570,46 @@ export function createHeadlessBatchRunner({ getConfig, logger, pool } = {}) {
     const taskId = `hc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const items = {};
     const fresh = [];
-    const attached = [];
     for (const a of accounts) {
       const label = a.remark || a.phone || a.name || a.id;
       const runningInfo = accountTaskMap.get(a.id);
       if (runningInfo && runningInfo.running) {
-        items[a.id] = {
-          accountId: a.id, label, phone: a.phone || '',
-          stage: 'running', message: '该账号已在后台打卡队列中，复用当前任务进度…',
-          done: false, startedAt: runningInfo.startedAt,
-        };
-        attached.push({ accountId: a.id, info: runningInfo.info });
+        // 复用正在运行的同一任务项引用，这样两个批次看到的进度与跳过状态一致
+        items[a.id] = runningInfo.sharedItem;
         continue;
       }
       const item = {
         accountId: a.id, label, phone: a.phone || '',
-        stage: 'queued', message: '排队等待后台执行…', done: false, startedAt: Date.now(),
+        stage: 'queued', message: '排队等待后台执行…', done: false, skipped: false, startedAt: Date.now(),
       };
       items[a.id] = item;
       fresh.push({ account: a, item });
     }
 
-    const task = { taskId, status: 'running', startedAt: Date.now(), finishedAt: null, items, results: [] };
+    const task = { taskId, status: 'running', startedAt: Date.now(), finishedAt: null, items, cancelled: false };
     tasks.set(taskId, task);
-    // 只保留最近 20 个任务
     if (tasks.size > 20) {
       const sorted = [...tasks.values()].sort((a, b) => b.startedAt - a.startedAt);
       for (const old of sorted.slice(20)) if (old.status !== 'running') tasks.delete(old.taskId);
     }
 
-    // 把复用中的其他任务的 item 同步挂钩：为 attached 账号建立轻量轮询（不另起模型会话）
-    const attachedWaits = attached.map(({ accountId, info }) => new Promise((resolve) => {
-      let ticks = 0;
-      const poll = setInterval(() => {
-        ticks++;
-        const cur = accountTaskMap.get(accountId);
-        if ((!cur || !cur.running) || ticks > 150) {
-          clearInterval(poll);
-          const it = items[accountId];
-          if (it) {
-            const latest = info.resultByAccount?.[accountId];
-            it.done = true;
-            it.ok = latest?.ok ?? true;
-            it.stage = it.ok ? 'done' : 'failed';
-            it.message = latest?.message || '已完成';
-            it.finishedAt = Date.now();
-          }
-          resolve(latest || null);
-        }
-      }, 1500);
-    }));
-
     const execution = (async () => {
       const resultByAccount = {};
-      // 先启动本批 fresh 任务（受并发数限制）
       const queue = [...fresh];
       const workers = Array.from({ length: Math.max(1, Math.min(concurrency, queue.length || 1)) }, async () => {
         while (queue.length > 0) {
+          if (task.cancelled) {
+            for (const rest of queue.splice(0)) {
+              rest.item.done = true; rest.item.ok = false; rest.item.skipped = true; rest.item.skippedManually = true;
+              rest.item.stage = 'skipped'; rest.item.message = '已跳过（整批已取消）'; rest.item.finishedAt = Date.now();
+            }
+            break;
+          }
           const { account, item } = queue.shift();
-          const entry = { running: true, startedAt: Date.now(), info: { resultByAccount: {} }, promise: null };
+          const entry = { running: true, startedAt: Date.now(), sharedItem: item, promise: null };
           accountTaskMap.set(account.id, entry);
-          entry.promise = executeOne(account, activityCode, item, timeoutMs).then((out) => {
+          entry.promise = executeOne(account, activityCode, item, timeoutMs, task).then((out) => {
             resultByAccount[account.id] = out;
-            entry.info.resultByAccount[account.id] = out;
             return out;
           }).finally(() => {
             entry.running = false;
@@ -589,7 +618,6 @@ export function createHeadlessBatchRunner({ getConfig, logger, pool } = {}) {
         }
       });
       await Promise.all(workers);
-      await Promise.all(attachedWaits);
       task.status = 'done';
       task.finishedAt = Date.now();
       task.resultByAccount = resultByAccount;
@@ -603,8 +631,72 @@ export function createHeadlessBatchRunner({ getConfig, logger, pool } = {}) {
     });
 
     task.promise = execution;
-    return { taskId, accepted: true, attachedCount: attached.length, startedCount: fresh.length };
+    return { taskId, accepted: true, startedCount: fresh.length, task: toPublicTask(task) };
   }
 
-  return { startBatch, getSnapshot: (id = '') => toPublicTask(getSnapshot(id)), tasks };
+  /** 跳过某个正在排队/运行的账号（排队立即标记跳过；运行中触发 abort 杀掉其子进程）。 */
+  function skipAccount(taskId, accountId) {
+    const t = tasks.get(taskId);
+    if (!t) return { ok: false, message: '任务不存在或已结束' };
+    const it = t.items[accountId];
+    if (!it) return { ok: false, message: '该账号不在此任务中' };
+    if (it.done) return { ok: false, message: '该账号已完成，无需跳过' };
+    it.skippedManually = true;
+    if (it.abortController) {
+      it.abortController.abort();
+      it.message = '正在中止并跳过…';
+    } else {
+      it.done = true;
+      it.ok = false;
+      it.skipped = true;
+      it.stage = 'skipped';
+      it.message = '已手动跳过';
+      it.finishedAt = Date.now();
+    }
+    return { ok: true, message: '已提交跳过', task: toPublicTask(t) };
+  }
+
+  /** 取消整批任务（所有未完成账号标记为跳过并终止正在跑的子进程）。 */
+  function cancelBatch(taskId) {
+    const t = tasks.get(taskId);
+    if (!t) return { ok: false, message: '任务不存在' };
+    t.cancelled = true;
+    for (const it of Object.values(t.items)) {
+      if (it.done) continue;
+      it.skippedManually = true;
+      if (it.abortController) {
+        it.abortController.abort();
+        it.message = '正在中止…';
+      } else {
+        it.done = true; it.ok = false; it.skipped = true; it.stage = 'skipped';
+        it.message = '已取消'; it.finishedAt = Date.now();
+      }
+    }
+    return { ok: true, task: toPublicTask(t) };
+  }
+
+  /** 从前端/后台任务列表中移除（忽略）：运行中需先 cancel；已结束的直接从记录中删除或清空单项。 */
+  function dismissBatch(taskId = '', accountId = '') {
+    if (taskId && accountId) {
+      const t = tasks.get(taskId);
+      if (!t) return { ok: true };
+      if (!t.items[accountId]?.done) return skipAccount(taskId, accountId);
+      delete t.items[accountId];
+      if (Object.keys(t.items).length === 0 && t.status !== 'running') tasks.delete(taskId);
+      return { ok: true, task: toPublicTask(t) || null };
+    }
+    if (taskId) {
+      const t = tasks.get(taskId);
+      if (t && t.status === 'running') cancelBatch(taskId);
+      tasks.delete(taskId);
+      return { ok: true, task: null };
+    }
+    for (const [id, t] of tasks.entries()) {
+      if (t.status !== 'running') tasks.delete(id);
+    }
+    const active = getSnapshot('');
+    return { ok: true, task: active ? toPublicTask(active) : null };
+  }
+
+  return { startBatch, skipAccount, cancelBatch, dismissBatch, getSnapshot: (id = '') => toPublicTask(getSnapshot(id)), tasks };
 }

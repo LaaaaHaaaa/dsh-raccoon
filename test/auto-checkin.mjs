@@ -246,5 +246,51 @@ try {
   assert.equal(finalSnap.items[0].ok, true, '批量启动的真实子进程流程应执行成功：' + finalSnap.items[0].message);
 }
 
+// 8. 跳过与忽略/关闭接口：skipAccount 终止运行项，dismissBatch 彻底移除任务记录
+{
+  const runner = createHeadlessBatchRunner({
+    getConfig: () => ({ enabled: true, baseUrl: 'https://xiaohuanxiong.com', accounts: { headlessConcurrency: 1 } }),
+    logger: null,
+  });
+  // 造一个运行中的任务：预登记后 mock 一个挂起的 local_turns status 让它停在 running
+  const origFetch2 = globalThis.fetch;
+  let statusCalls = 0;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const jsonRes = (data) => ({ ok: true, status: 200, json: async () => ({ code: 0, data }), text: async () => JSON.stringify({ code: 0, data }) });
+    if (u.includes('chat/completions')) return { status: 200, text: async () => JSON.stringify({ id: 'ok', choices: [] }) };
+    if (u.includes('local_turns')) { statusCalls++; await new Promise(r => setTimeout(r, 120)); return jsonRes({ checkin: { status: 'pending' } }); }
+    if (u.includes('activity_cases?')) return jsonRes({ cases: [{ example_id: 'ex-1', name: '案例', prompt: '案例内容', available: true }] });
+    if (u.includes('consent')) return jsonRes({ accepted: true });
+    if (u.includes('checkin/calendar')) return jsonRes({ activity_status: 'active', cycles: [{ cycle_start: today, cycle_end: today, consecutive_days: 0, days: [{ date: today, status: 'today' }] }] });
+    if (u.includes('/activities/2026-winter')) return jsonRes({ activity_code: '2026-winter', title: '21天打卡挑战', stage: 'in_progress' });
+    return jsonRes({});
+  };
+  try {
+    const br = runner.startBatch({ accounts: [{ id: 'sk-1', name: 'SkipMe', accessToken: 'tok-sk', device: {} }, { id: 'sk-2', name: 'SkipMe2', accessToken: 'tok-sk2', device: {} }], timeoutMs: 3000 });
+    await new Promise(r => setTimeout(r, 120));
+    const skipOut = runner.skipAccount(br.taskId, 'sk-2'); // sk-2 还在排队
+    assert.equal(skipOut.ok, true, '运行中跳过接口返回 ok:true（不是 400）');
+    const cancelOut = runner.cancelBatch(br.taskId);
+    assert.equal(cancelOut.ok, true);
+    await runner.tasks.get(br.taskId).promise;
+    const afterCancel = runner.getSnapshot(br.taskId);
+    assert.equal(afterCancel.status, 'done');
+    assert.equal(afterCancel.failCount, 0, '取消/跳过不应计入 failCount（不再出现“未成功 1”与“跳过”标签矛盾）');
+    assert.equal(afterCancel.skippedCount, afterCancel.completedCount, '全部被跳过的项均归入 skippedCount');
+
+    // dismiss 单条失败/跳过项
+    const dmOne = runner.dismissBatch(br.taskId, 'sk-2');
+    assert.equal(dmOne.ok, true);
+    // 关闭整张卡片
+    const dmAll = runner.dismissBatch(br.taskId);
+    assert.equal(dmAll.ok, true);
+    assert.equal(runner.getSnapshot(br.taskId), null, '关闭后后端不再保留任务记录（刷新页面不会重新冒出来）');
+    assert.equal(runner.getSnapshot(''), null, '无进行中任务时默认快照也不返回已关闭的旧任务');
+  } finally {
+    globalThis.fetch = origFetch2;
+  }
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('auto-checkin tests passed');

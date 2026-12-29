@@ -1090,6 +1090,24 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
     return headlessRunner.getSnapshot(taskId);
   }
 
+  function skipCommunityAccount(taskId, accountId) {
+    const out = headlessRunner.skipAccount(taskId, accountId);
+    if (out?.task) {
+      const remainingRunning = out.task.status === 'running';
+      state.community.running = remainingRunning;
+    }
+    return out;
+  }
+
+  function cancelCommunityBatch(taskId) {
+    const out = headlessRunner.cancelBatch(taskId);
+    return out;
+  }
+
+  function dismissCommunityBatch(taskId = '', accountId = '') {
+    return headlessRunner.dismissBatch(taskId, accountId);
+  }
+
   function status() {
     const cfg = getConfig();
     const codes = [...new Set([...DEFAULT_ACTIVITY_CODES, ...(cfg.accounts?.checkinActivityCodes || [])])];
@@ -1135,5 +1153,5 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
     return () => { clearInterval(dailyTimer); clearInterval(communityTimer); clearTimeout(bootDaily); };
   }
 
-  return { runOnce, runDailyNow, runCommunityNow, startCommunityBatch, getCommunityBatch, status, start };
+  return { runOnce, runDailyNow, runCommunityNow, startCommunityBatch, getCommunityBatch, skipCommunityAccount, cancelCommunityBatch, dismissCommunityBatch, status, start };
 }

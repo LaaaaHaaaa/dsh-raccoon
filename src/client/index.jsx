@@ -143,7 +143,12 @@ const PANEL_CSS = `
 .rc-bar-track { height: 5px; border-radius: 999px; background: var(--rc-subtle); overflow: hidden; margin-top: 6px; }
 .rc-bar-fill { height: 100%; border-radius: 999px; background: var(--dsw-alias-brand-primary, #2563eb); transition: width .35s ease; }
 .rc-stage-list { display: flex; flex-direction: column; margin-top: 8px; border-top: 0.5px solid var(--rc-line-soft); }
-.rc-stage-row { display: grid; grid-template-columns: minmax(120px, .8fr) minmax(0, 2fr) auto; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 0.5px dashed var(--rc-line-soft); font-size: 12px; }
+.rc-stage-row { display: grid; grid-template-columns: minmax(130px, .8fr) minmax(0, 2.2fr) auto auto; gap: 12px; align-items: center; padding: 8px 0; border-bottom: 0.5px dashed var(--rc-line-soft); font-size: 12px; }
+.rc-status-badge { font-size: 12px; line-height: 20px; font-weight: 500; color: var(--rc-muted); }
+.rc-status-badge.ok { color: var(--rc-ok); }
+.rc-status-badge.skip { color: var(--rc-warn); }
+.rc-status-badge.fail { color: var(--rc-err); }
+.rc-status-badge.running { color: var(--dsw-alias-brand-primary, #2563eb); }
 .rc-stage-row:last-child { border-bottom: 0; }
 .rc-dot-pulse { animation: rcPulse 1.2s ease-in-out infinite; }
 @keyframes rcPulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
@@ -152,7 +157,7 @@ const PANEL_CSS = `
   .rc-checkin-head { display: none; }
   .rc-checkin-row { grid-template-columns: 1fr; row-gap: 8px; }
   .rc-checkin-row .rc-row-actions { justify-content: flex-start; max-width: none; }
-  .rc-stage-row { grid-template-columns: 1fr; gap: 2px; }
+  .rc-stage-row { grid-template-columns: 1fr; gap: 4px; }
   .rc-kpi-sep { display: none; }
 }
 `;
@@ -236,47 +241,125 @@ function useBatchProgress(onSettled) {
   }, [clear]);
 
   useEffect(() => () => clear(), [clear]);
-  return { taskId, task, watch, setTask, clear };
+  const setTaskAndStore = useCallback((t) => setTask(t), []);
+  return { taskId, task, watch, setTask: setTaskAndStore, clear, setTaskId };
 }
 
 /** 渲染实时任务进度卡片（在「账号」与「签到打卡」两个标签页共用）。 */
-function BatchProgressCard({ task, onDismiss }) {
+function BatchProgressCard({ task, onTaskUpdate, onRefreshAfter }) {
+  const [actionBusy, setActionBusy] = useState('');
   if (!task) return null;
-  const total = Number(task.total || task.items?.length || 0);
-  const done = Number(task.completedCount ?? (task.items || []).filter((i) => i.done).length);
+
+  const items = Array.isArray(task.items) ? task.items : [];
+  const total = Number(task.total || items.length || 0);
+  const done = Number(task.completedCount ?? items.filter((i) => i.done).length);
   const running = task.status === 'running';
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-  const okCount = (task.items || []).filter((i) => i.ok).length;
-  const failCount = (task.items || []).filter((i) => i.done && !i.ok).length;
 
-  const stageBadge = (it) => {
-    if (!it.done) {
-      return <Tag tone="brand"><span className="rc-dot rc-dot-ok rc-dot-pulse" />进行中</Tag>;
+  // 与后端统计口径完全一致：成功 / 跳过 / 失败分开统计
+  const okCount = items.filter((i) => i.done && i.ok).length;
+  const skipCount = items.filter((i) => i.done && !i.ok && (i.skipped || i.stage === 'skipped')).length;
+  const failCount = items.filter((i) => i.done && !i.ok && !(i.skipped || i.stage === 'skipped')).length;
+
+  const handleSkipOne = async (it) => {
+    setActionBusy(it.accountId);
+    try {
+      const out = await api('/checkin/batch-skip', { method: 'POST', body: { taskId: task.taskId, accountId: it.accountId } });
+      if (out.task) onTaskUpdate?.(out.task);
+    } finally {
+      setActionBusy('');
     }
-    if (it.ok) return <Tag tone="ok">成功</Tag>;
-    return <Tag tone={it.stage === 'skipped' ? 'warn' : 'error'}>{it.stage === 'skipped' ? '跳过' : '未成功'}</Tag>;
   };
+
+  const handleIgnoreOne = async (it) => {
+    setActionBusy(it.accountId);
+    try {
+      const out = await api('/checkin/batch-dismiss', { method: 'POST', body: { taskId: task.taskId, accountId: it.accountId } });
+      onTaskUpdate?.(out.task || null);
+      if (!out.task || out.task.items.length === 0) await onRefreshAfter?.();
+    } finally {
+      setActionBusy('');
+    }
+  };
+
+  const handleCancelAll = async () => {
+    setActionBusy('__all');
+    try {
+      const out = await api('/checkin/batch-cancel', { method: 'POST', body: { taskId: task.taskId } });
+      if (out.task) onTaskUpdate?.(out.task);
+    } finally {
+      setActionBusy('');
+    }
+  };
+
+  const handleClose = async () => {
+    setActionBusy('__close');
+    try {
+      await api('/checkin/batch-dismiss', { method: 'POST', body: { taskId: task.taskId } });
+      onTaskUpdate?.(null);
+      await onRefreshAfter?.();
+    } finally {
+      setActionBusy('');
+    }
+  };
+
+  const titleText = running
+    ? `后台打卡进行中（${done}/${total}）`
+    : (() => {
+      const parts = [`成功 ${okCount}`];
+      if (skipCount) parts.push(`跳过 ${skipCount}`);
+      if (failCount) parts.push(`失败 ${failCount}`);
+      // 没有失败只有跳过时标题不显示红色/失败语气
+      return failCount === 0 && skipCount > 0 ? `打卡处理完毕（${parts.join(' · ')}）` : `打卡完成（${parts.join(' · ')}）`;
+    })();
 
   return (
     <div className={running ? 'rc-progress-card' : 'rc-card'}>
-      <Stack gap="0.45rem">
+      <Stack gap="0.5rem">
         <Row between wrap align="center" gap="0.5rem">
-          <Row gap="0.45rem" align="center" wrap>
-            <span className="rc-title">{running ? `后台正在打卡（${done}/${total}）` : `本次打卡完成（成功 ${okCount}${failCount ? `，未成功 ${failCount}` : ''}）`}</span>
-            {!running && onDismiss ? <Button size="sm" variant="ghost" onClick={onDismiss}>收起</Button> : null}
+          <span className="rc-title">{titleText}</span>
+          <Row gap="0.35rem" wrap align="center">
+            {running ? (
+              <Button size="sm" variant="ghost" loading={actionBusy === '__all'} onClick={() => { void handleCancelAll(); }}>全部跳过</Button>
+            ) : null}
+            <Button size="sm" variant="subtle" loading={actionBusy === '__close'} onClick={() => { void handleClose(); }}>
+              {running ? '停止并关闭' : '关闭'}
+            </Button>
           </Row>
-          <Text size="xs" tone="muted">后台静默执行 · 不切换桌面客户端</Text>
         </Row>
         <div className="rc-bar-track"><div className="rc-bar-fill" style={{ width: `${running ? Math.max(6, pct) : 100}%` }} /></div>
-        {Array.isArray(task.items) && task.items.length > 0 ? (
+        {items.length > 0 ? (
           <div className="rc-stage-list">
-            {task.items.map((it) => (
-              <div key={it.accountId} className="rc-stage-row">
-                <span style={{ fontWeight: 600, color: 'var(--rc-text)' }}>{it.label}{it.phone && !String(it.label).includes(it.phone) ? `（${it.phone}）` : ''}</span>
-                <span style={{ color: it.done && !it.ok ? 'var(--rc-err)' : it.done ? 'var(--rc-ok)' : 'var(--rc-muted)' }} title={it.message}>{it.message || (it.done ? '' : '处理中…')}</span>
-                <span>{stageBadge(it)}</span>
-              </div>
-            ))}
+            {items.map((it) => {
+              const isSkipped = !it.ok && (it.skipped || it.stage === 'skipped');
+              let badgeClass = 'fail';
+              let badgeText = '失败';
+              if (!it.done) { badgeClass = 'running'; badgeText = '进行中…'; }
+              else if (it.ok) { badgeClass = 'ok'; badgeText = '成功'; }
+              else if (isSkipped) { badgeClass = 'skip'; badgeText = it.message === '已手动跳过' || it.message.includes('已跳过') ? '已跳过' : '已跳过'; }
+
+              return (
+                <div key={it.accountId} className="rc-stage-row">
+                  <span style={{ fontWeight: 600, color: 'var(--rc-text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={it.label}>
+                    {it.label}
+                  </span>
+                  <span
+                    style={{ color: !it.done ? 'var(--rc-muted)' : it.ok ? 'var(--rc-ok)' : isSkipped ? 'var(--rc-warn)' : 'var(--rc-err)', wordBreak: 'break-word' }}
+                    title={it.message}
+                  >
+                    {it.message || (it.done ? '' : '处理中…')}
+                  </span>
+                  <span className={`rc-status-badge ${badgeClass}`}>{badgeClass === 'running' && <span className="rc-dot rc-dot-ok rc-dot-pulse" style={{ marginRight: 5 }} />}{badgeText}</span>
+                  <span style={{ minWidth: 58, textAlign: 'right' }}>
+                    {!it.done ? (
+                      <Button size="sm" variant="ghost" loading={actionBusy === it.accountId} onClick={() => { void handleSkipOne(it); }}>跳过</Button>
+                    ) : (!it.ok ? (
+                      <Button size="sm" variant="ghost" loading={actionBusy === it.accountId} onClick={() => { void handleIgnoreOne(it); }}>忽略</Button>
+                    ) : null)}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         ) : null}
       </Stack>
@@ -1071,7 +1154,7 @@ function AccountsTab({
         </div>
 
         {busyMap.__batchCheckin && busyMap.__progressText ? <Notice kind="info" title={busyMap.__progressText} /> : null}
-        {accountsBatchTask ? <BatchProgressCard task={accountsBatchTask} onDismiss={accountsBatchTask.status !== 'running' ? () => setAccountsBatch(null) : undefined} /> : null}
+        {accountsBatchTask ? <BatchProgressCard task={accountsBatchTask} onTaskUpdate={(t) => setAccountsBatch(t)} onRefreshAfter={async () => { await reload({ force: true }); await onRefreshOverview(); }} /> : null}
 
         {accounts.length === 0 ? (
           <EmptyState title="还没有小浣熊账号" description="点下方「添加账号」用浏览器授权或微信扫码登录一次，手机号会自动显示在账号行里。" />
@@ -1223,13 +1306,8 @@ function CheckinTab({ state, reload, settings, setNotice }) {
   const { task: batchTask, watch, setTask: setBatchTask } = useBatchProgress(async (finishedTask) => {
     await loadOverview({ silent: true });
     await reload({ force: true });
-    const items = finishedTask?.items || [];
-    const ok = items.filter((i) => i.ok).length;
-    const bad = items.filter((i) => i.done && !i.ok).length;
-    setNotice?.({
-      kind: bad === 0 ? 'ok' : (ok > 0 ? 'warn' : 'error'),
-      text: bad === 0 ? `后台打卡完成：${ok} 个账号已打卡` : `打卡完成：成功 ${ok} 个，未成功 ${bad} 个（详情见进度列表）`,
-    });
+    const skip = Number(finishedTask?.skippedCount || 0);
+    setNotice?.(null);
   });
 
   useEffect(() => { void loadOverview(); }, [loadOverview]);
@@ -1376,7 +1454,7 @@ function CheckinTab({ state, reload, settings, setNotice }) {
         </Stack>
       </div>
 
-      <BatchProgressCard task={batchTask} onDismiss={batchTask && batchTask.status !== 'running' ? () => setBatchTask(null) : undefined} />
+      <BatchProgressCard task={batchTask} onTaskUpdate={(t) => setBatchTask(t)} onRefreshAfter={async () => { await loadOverview({ silent: true }); await reload({ force: true }); }} />
 
       {accounts.length === 0 ? (
         <EmptyState title="还没有账号" description="先到「账号」标签添加账号，这里会列出每个账号的今日打卡与积分状态。" />
