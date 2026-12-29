@@ -144,7 +144,23 @@ export function toAccountView(account) {
     },
     quotaFresh,
     expiringPoints: expiringSummaryOf(account.quota, nowMs),
+    nearestPointsExpiry: nearestPointsBatchOf(account.quota, nowMs),
     quota: account.quota ? { ...account.quota, packages } : null,
+  };
+}
+
+/** 当前剩余积分里「最早到期的一批」（不限 3 天窗口，供界面提示「X 天后到期」）。 */
+export function nearestPointsBatchOf(quota, nowMs = Date.now()) {
+  const batches = expiringBatchesOf(quota, nowMs);
+  if (batches.length === 0) return null;
+  const nearest = batches[0];
+  const diffMs = nearest.expiresAt - nowMs;
+  const days = Math.floor(diffMs / 86_400_000);
+  return {
+    expiresAt: nearest.expiresAt,
+    days,
+    points: Number(nearest.total) || 0,
+    expiringSoon: diffMs <= EXPIRING_SOON_MS,
   };
 }
 

@@ -39,6 +39,7 @@ const STATE = {
       hasRefreshToken: true,
       iam: false,
       lastError: '',
+      nearestPointsExpiry: { expiresAt: Date.now() + 2 * 86400_000 + 3600_000, days: 2, points: 300, expiringSoon: true },
       quota: { unit: 'points', balance: 4200, packages: [{ name: '奖励积分', unit: 'points', total: 3000 }] },
     },
     { id: 'uid-2', name: '小浣熊 B', uid: 'uid-2', phone: '13900002222', remark: '', inPool: true, disabled: true, expiresInSec: 60, hasRefreshToken: false, iam: false, lastError: '', quota: { balance: 20 } },
@@ -201,6 +202,7 @@ await t('账号页：workbuddy 风格账号表、手机号与备注回显、勾�
   assert.match(text(), /仅 30 天有效/u);
   assert.match(text(), /到期需重登/u);
   assert.match(text(), /微信扫码/u);
+  assert.match(text(), /积分 2 天后到期/u);
 });
 
 await t('统一「添加账号」弹窗：内含浏览器授权与微信扫码切换，点开始授权打 /login/start', async () => {

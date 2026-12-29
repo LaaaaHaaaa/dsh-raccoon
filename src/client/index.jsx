@@ -205,6 +205,21 @@ function formatDuration(seconds) {
   return `${Math.max(1, Math.floor(seconds / 60))} 分钟后到期`;
 }
 
+/** 积分批次到期提示：days 按向下取整天数展示（如「0 天后到期（今天 23:59）」更明确），不足 1 天显示「今天到期」。 */
+function formatPointsExpiry(batch) {
+  if (!batch || !batch.expiresAt) return null;
+  const diffMs = batch.expiresAt - Date.now();
+  if (diffMs <= 0) return null;
+  const date = new Date(batch.expiresAt);
+  const dateLabel = `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  const hours = Math.max(1, Math.floor(diffMs / 3_600_000));
+  const label = diffMs < 86_400_000
+    ? (diffMs < 3_600_000 ? `积分不足 1 小时到期（${dateLabel}）` : `积分约 ${hours} 小时后到期（今天）`)
+    : `积分 ${Math.floor(diffMs / 86_400_000)} 天后到期（${dateLabel}）`;
+  const shortLabel = diffMs < 86_400_000 ? '积分今天到期' : `积分 ${Math.floor(diffMs / 86_400_000)} 天后到期`;
+  return { shortLabel, label: `${label}（${dateLabel}）`, expiringSoon: batch.expiringSoon === true };
+}
+
 function needsRelogin(account) {
   if (!account || account.disabled) return false;
   if (account.expiresInSec <= 0) return true;
@@ -676,6 +691,11 @@ function AccountDetailModal({ account, state, onClose, onAction, busyAction, onR
         <Stack gap="0.4rem">
           <Text size="sm" weight="semibold">积分与权益</Text>
           <KeyValueRow label="当前可用积分" value={formatPoints(account.quota?.balance)} />
+          {(() => {
+            const expiry = formatPointsExpiry(account.nearestPointsExpiry);
+            return expiry ? <KeyValueRow label="最早到期的一批积分" value={expiry.label} /> : null;
+          })()}
+          {account.expiringPoints ? <KeyValueRow label="3 天内临期积分（优先消耗）" value={`${formatPoints(account.expiringPoints.points)} 分`} /> : null}
           {packages.map((item) => (
             <KeyValueRow key={item.name} label={item.name} value={formatPoints(item.total)} />
           ))}
@@ -861,6 +881,14 @@ function AccountsTab({
               <Switch checked={poolEnabled} aria-label="启用账号池自动选号" onChange={(enabled) => onPool({ enabled })} />
               <span className="rc-title">启用账号池自动选号</span>
               <Tag tone={poolEnabled ? 'brand' : 'default'}>{poolEnabled ? '自动挑号' : '固定当前选用'}</Tag>
+              {state?.effective?.id ? (() => {
+                const target = accounts.find((a) => a.id === state.effective.id);
+                return (
+                  <span className="rc-faint" title={state.effective.reason || ''}>
+                    下次选中：{target?.remark || target?.name || state.effective.id}
+                  </span>
+                );
+              })() : null}
             </Row>
             <Row gap="0.4rem" wrap align="center">
               <Tag tone="ok">可持久保活 {accounts.filter((a) => a.hasRefreshToken).length}</Tag>
@@ -955,7 +983,13 @@ function AccountsTab({
                   />
                   <div className="rc-cell">
                     <div><span className="rc-pts">{formatPoints(balance)}</span> <span className="rc-faint">分</span></div>
-                    <div className={account.expiresInSec <= 0 ? 'rc-err-text' : account.hasRefreshToken ? 'rc-faint' : 'rc-warn-text'} title={keepAliveCapability(account).hint}>{formatDuration(account.expiresInSec)}</div>
+                    <div className={account.expiresInSec <= 0 ? 'rc-err-text' : account.hasRefreshToken ? 'rc-faint' : 'rc-warn-text'} title={keepAliveCapability(account).hint}>令牌 {formatDuration(account.expiresInSec)}</div>
+                    {(() => {
+                      const expiry = formatPointsExpiry(account.nearestPointsExpiry);
+                      return expiry ? (
+                        <div className={expiry.expiringSoon ? 'rc-warn-text' : 'rc-faint'} title={expiry.label}>{expiry.shortLabel}{expiry.expiringSoon ? ' · 优先花' : ''}</div>
+                      ) : null;
+                    })()}
                   </div>
                   <div className="rc-cell">
                     {rowStatusLine(account)}
