@@ -1359,7 +1359,7 @@ function CheckinTab({ state, reload, settings, setNotice }) {
                 aria-label="自动社区打卡"
                 onChange={(next) => { void settings.setField('accounts', { ...accountsCfg, autoWinterCheckin: next }); }}
               />
-              <Text size="xs" tone="muted">自动社区打卡{accountsCfg.autoWinterCheckin === true ? `（每 ${overview.auto?.intervalMinutes || 360} 分钟检查）` : ''}</Text>
+              <Text size="xs" tone="muted">自动社区打卡</Text>
             </Row>
             <Row gap="0.4rem" align="center">
               <Switch
@@ -1367,7 +1367,7 @@ function CheckinTab({ state, reload, settings, setNotice }) {
                 aria-label="自动积分签到"
                 onChange={(next) => { void settings.setField('accounts', { ...accountsCfg, autoDailyCheckin: next }); }}
               />
-              <Text size="xs" tone="muted">自动积分签到{accountsCfg.autoDailyCheckin !== false ? `（每 ${overview.auto?.dailyIntervalMinutes || 180} 分钟）` : ''}</Text>
+              <Text size="xs" tone="muted">自动积分签到</Text>
             </Row>
             <Button size="sm" variant="subtle" loading={busyId === '__all:daily'} disabled={activeCount === 0 || busyId !== ''} onClick={() => { void runDailyOnly(null); }}>
               领取全部积分

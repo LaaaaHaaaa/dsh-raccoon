@@ -211,5 +211,40 @@ try {
   delete process.env.RC_TEST_ORDER_FILE;
 }
 
+// 7. startBatch 批量启动器：非阻塞返回 taskId、进度快照可读、完成后 done=true
+{
+  preRegistered = false;
+  mode = 'active-today';
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const jsonRes = (data, status = 200) => ({ ok: status < 400, status, json: async () => ({ code: 0, biz_code: 'success', data }), text: async () => JSON.stringify({ code: 0, data }) });
+    if (u.includes('chat/completions')) return { status: 200, text: async () => JSON.stringify({ id: 'ok', choices: [] }) };
+    if (u.includes('local_turns/complete') || u.includes('local_turns/status')) return jsonRes({ checkin: { status: 'first_success', receipt_id: 'R-B1' } });
+    if (u.includes('local_turns')) { preRegistered = true; return jsonRes(JSON.parse(opts.body || '{}')); }
+    if (u.includes('activity_cases?')) return jsonRes({ cases: [{ example_id: 'ex-1', name: '案例', prompt: '做一个流程图', available: true }] });
+    if (u.includes('consent')) return jsonRes({ accepted: true });
+    if (u.includes('checkin/calendar')) return jsonRes({ activity_status: 'active', cycles: [{ cycle_start: today, cycle_end: today, consecutive_days: preRegistered ? 1 : 0, days: [{ date: today, status: preRegistered ? 'checked_auto' : 'today' }] }] });
+    if (u.includes('/activities/2026-winter')) return jsonRes({ activity_code: '2026-winter', title: '21天打卡挑战', stage: 'in_progress' });
+    return jsonRes({});
+  };
+  fs.writeFileSync(orderFile, '');
+  const runner = createHeadlessBatchRunner({
+    getConfig: () => ({ enabled: true, baseUrl: 'https://xiaohuanxiong.com', accounts: { headlessConcurrency: 2 } }),
+    logger: null,
+    pool: null,
+  });
+  const batchRes = runner.startBatch({ accounts: [{ id: 'b-1', name: 'B1', accessToken: 'tok-b1', device: {} }], activityCode: '2026-winter' });
+  assert.ok(batchRes.taskId, 'startBatch 应立即返回 taskId');
+  const immediate = runner.getSnapshot(batchRes.taskId);
+  assert.ok(immediate && (immediate.status === 'running' || immediate.status === 'done'), '快照可立即读取');
+  const rawTask = runner.tasks.get(batchRes.taskId);
+  await rawTask.promise;
+  const finalSnap = runner.getSnapshot(batchRes.taskId);
+  assert.equal(finalSnap.status, 'done');
+  assert.equal(finalSnap.completedCount, 1);
+  assert.equal(finalSnap.items[0].accountId, 'b-1');
+  assert.equal(finalSnap.items[0].ok, true, '批量启动的真实子进程流程应执行成功：' + finalSnap.items[0].message);
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('auto-checkin tests passed');

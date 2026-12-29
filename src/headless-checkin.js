@@ -536,7 +536,7 @@ export function createHeadlessBatchRunner({ getConfig, logger, pool } = {}) {
         stage: 'queued', message: '排队等待后台执行…', done: false, startedAt: Date.now(),
       };
       items[a.id] = item;
-      fresh.push({ account, item });
+      fresh.push({ account: a, item });
     }
 
     const task = { taskId, status: 'running', startedAt: Date.now(), finishedAt: null, items, results: [] };
