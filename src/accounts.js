@@ -29,8 +29,11 @@ const POOL_KEY = 'dsh-raccoon/pool';
 
 /** 积分新鲜度窗口：只有 10 分钟内的读数参与「积分高者优先」；普通选号只读缓存不发请求。 */
 const QUOTA_FRESH_MS = 10 * 60_000;
-/** 除冷却（coolUntil）外，探测结果里会短期阻塞选号的类型：限流由 coolUntil 精确控制恢复时间。 */
-const PROBE_BLOCKING_OUTCOMES = new Set(['rejected', 'failed', 'out-of-credit']);
+/** 探测结果里会硬性阻塞选号的类型：仅限凭据被拒（rejected）。限流走 coolUntil 精确到期。 */
+const PROBE_BLOCKING_OUTCOMES = new Set(['rejected']);
+/** 软降级（排最后但不一票否决）的探测结果：短时网络抖动/超时不能把所有账号全禁死。 */
+const PROBE_SOFT_DEMOTE_OUTCOMES = new Set(['failed', 'out-of-credit']);
+const SOFT_DEMOTE_MS = 10 * 60_000;
 /** 临期积分窗口：3 天内到期的积分优先花。 */
 const EXPIRING_SOON_MS = 3 * 24 * 3600_000;
 /** 每次抓取积分批次账单的最大页数（防止账单异常时死循环）。 */
@@ -367,11 +370,17 @@ export function createAccountPool({
     const expiresInSec = account.expiresAt ? account.expiresAt - Math.floor(Date.now() / 1000) : 0;
     if (account.disabled === true || expiresInSec <= 0) return false;
     if (Number(account.coolUntil ?? 0) > nowMs) return false;
-    // 近期探测判为凭据被拒 / 连通性失败 / 额度耗尽的，30 分钟内不参与选择（限流由 coolUntil 控制）
+    // 只有凭据被拒（rejected）在 30 分钟内硬性禁用；连通性失败只做软降级，避免网络抖动把所有号禁死
     if (PROBE_BLOCKING_OUTCOMES.has(account.lastProbe?.outcome) && nowMs - Number(account.lastProbe.atMs ?? 0) < 30 * 60_000) {
       return false;
     }
     return true;
+  }
+
+  /** 软降级：近期连通性失败 / 额度不足探测记录（排最后，但当其它号也不健康时仍可兜底选中）。 */
+  function softDemoted(account, nowMs = Date.now()) {
+    return PROBE_SOFT_DEMOTE_OUTCOMES.has(account.lastProbe?.outcome)
+      && nowMs - Number(account.lastProbe?.atMs ?? 0) < SOFT_DEMOTE_MS;
   }
 
   /**
@@ -508,6 +517,10 @@ export function createAccountPool({
       const leftOk = usableOf(left) ? 1 : 0;
       const rightOk = usableOf(right) ? 1 : 0;
       if (leftOk !== rightOk) return rightOk - leftOk;
+      // 1b. 近期连通性失败/额度不足的排后面（但软降级不一票否决，避免全池抖动时空号）
+      const leftSoft = softDemoted(left, nowMs) ? 1 : 0;
+      const rightSoft = softDemoted(right, nowMs) ? 1 : 0;
+      if (leftSoft !== rightSoft) return leftSoft - rightSoft;
 
       // 2. 临期积分先花：3 天内到期的排前面；先到期先排；同到期时间临期积分多的优先
       const leftExp = expiringSummaryOf(left.quota, nowMs);

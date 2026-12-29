@@ -223,11 +223,19 @@ export function createCatalog({ upstream, pool, getConfig, logger }) {
       cache.clear();
       lastError = null;
     },
-    /** 取目录（自动选号）。 */
+    /** 取目录（自动选号；冷却/限流导致无号可选时，用未停用的未过期令牌兜底拉目录，模型列表绝不因此变空）。 */
     async list({ force = false, signal } = {}) {
       const cfg = getConfig();
       if (!cfg.enabled) return [];
-      const account = await pool.acquire();
+      const nowSec = Math.floor(Date.now() / 1000);
+      const fallback = (pool.list?.() || []).find((a) => !a.disabled && Number(a.expiresAt ?? 0) > nowSec && a.accessToken);
+      let account;
+      try {
+        account = await pool.acquire();
+      } catch (error) {
+        if (!fallback) throw error; // 真的没有任何账号：保留原始「请先登录」错误
+        account = fallback;
+      }
       return load(account, { force, signal });
     },
     /** 指定账号的目录。 */

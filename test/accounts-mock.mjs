@@ -293,6 +293,21 @@ await t('规则 1：限流未恢复 / 凭据被拒 / 连通性失败排最后且
   for (const id of ['ok', 'cool', 'rej', 'net']) await pool.remove(id);
 });
 
+await t('连通性失败（failed）只做软降级排最后，不会把全池账号禁死导致模型列表清空', async () => {
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream: makeUpstream(), getConfig: () => readRaccoonConfig({}), logger: null, ...paths() });
+  pool.setPool({ poolEnabled: true });
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  const probeFail = { outcome: 'failed', message: '上游不可达：fetch failed', atMs: Date.now() };
+  await pool.upsert(makeAccount({ id: 'f1', uid: 'f1', expiresAt: future, lastProbe: probeFail, quota: freshQuota(100) }));
+  await pool.upsert(makeAccount({ id: 'f2', uid: 'f2', expiresAt: future, lastProbe: probeFail, quota: freshQuota(200) }));
+  assert.ok(pool.select()?.id, '全部账号近期网络超时时仍能选出兜底账号');
+  assert.equal(pool.views().every((v) => v.usable), true, '网络超时类失败不应把面板可用状态全部打成不可用');
+  // 有一个未探测失败的账号时，优先挑那个健康的
+  await pool.upsert(makeAccount({ id: 'healthy', uid: 'healthy', expiresAt: future, quota: freshQuota(10) }));
+  assert.equal(pool.select().id, 'healthy', '有健康账号时优先于近期网络失败的账号');
+  for (const id of ['f1', 'f2', 'healthy']) await pool.remove(id);
+});
+
 await t('规则 3：积分只在 10 分钟新鲜读数参与；普通选号纯读缓存不发网络请求', async () => {
   let upstreamCalls = 0;
   const upstream = makeUpstream({ jsonHandler: () => { upstreamCalls += 1; return { code: 0, data: {} }; } });
