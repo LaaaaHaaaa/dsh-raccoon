@@ -40,7 +40,7 @@ export const MODEL_FORBIDDEN_TTL_MS = 30 * 60_000;
 export function modelForbiddenMessageOf(account) {
   const p = account?.lastProbe;
   if (p?.outcome === 'model-forbidden' && Date.now() - Number(p.atMs || 0) < MODEL_FORBIDDEN_TTL_MS) {
-    return String(p.message || '小浣熊模型调用被拒（403 code=200114）').slice(0, 200);
+    return String(p.message || '模型权限受限').slice(0, 200);
   }
   return '';
 }
@@ -879,7 +879,7 @@ export function createAccountPool({
         // 若此前被判定为「模型访问被拒（200114）」，user_info 200 只能证明登录态没过期，不能把模型权限错误抹掉。
         ...(mfMsg
           ? {
-            lastError: `模型调用被拒（200114），需重新登录后打卡`,
+            lastError: '模型权限受限，需重新登录',
           }
           : { lastError: '' }),
       });

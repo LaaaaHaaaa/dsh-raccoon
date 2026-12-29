@@ -226,13 +226,16 @@ await t('统一「添加账号」弹窗：内含浏览器授权与微信扫码�
 
 await t('签到打卡页按账号逐行展示手机号与两类签到/打卡状态', async () => {
   await clickTab('签到打卡');
-  assert.match(text(), /社区打卡/u);
-  assert.match(text(), /签到/u);
+  assert.match(text(), /社区打卡已完成/u);
   assert.match(text(), /13800001111/u);
   assert.match(text(), /13900002222/u);
   assert.match(text(), /领取全部积分/u);
-  assert.match(text(), /一键打卡/u);
-  assert.match(text(), /后台打卡/u);
+  // uid-1 已打卡、uid-2 已停用：两者均不符合社区打卡条件，不显示打卡按钮与顶部一键打卡
+  const checkinRows = [...document.querySelectorAll('.rc-checkin-row')];
+  assert.ok(checkinRows.length >= 2, '列出全部账号行');
+  const disabledRow = checkinRows.find((r) => r.textContent.includes('13900002222'));
+  const rowButtons = [...(disabledRow?.querySelectorAll('button') || [])].map((b) => b.textContent.trim());
+  assert.ok(!rowButtons.includes('后台打卡'), '已停用账号不显示打卡按钮');
   await clickTab('账号');
 });
 

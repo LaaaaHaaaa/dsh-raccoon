@@ -607,7 +607,7 @@ async function dismissBlockingPopups(evalJs) {
  * 识别该 token 是否被上游以 403 code=200114「当前请求无权访问模型服务」拒绝。
  */
 export function recordModelForbidden(account, pool) {
-  const label = '模型调用被拒（200114），需重新登录后打卡';
+  const label = '模型权限受限，需重新登录';
   if (pool?.update) {
     void pool.update(account.id, {
       lastError: label,
@@ -1068,10 +1068,17 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
     pool?.load?.().catch(() => undefined);
     const all = (pool?.list?.() || []).filter((a) => !a.disabled);
     const targets = Array.isArray(accountIds) && accountIds.length > 0 ? all.filter((a) => accountIds.includes(a.id)) : all;
-    if (targets.length === 0) return { ok: false, message: '没有可打卡的目标账号' };
+    if (targets.length === 0) return { ok: false, message: '已跳过，请重新登录' };
+    // 已知模型权限受限的号不进执行队列，直接在进度里显示「已跳过，请重新登录」，避免每次空跑一次预检
+    const knownBad = targets.filter((a) => Boolean(modelForbiddenMessageOf(a)));
+    const runnable = targets.filter((a) => !modelForbiddenMessageOf(a));
+    if (runnable.length === 0 && knownBad.length > 0) {
+      const label = knownBad[0].remark || knownBad[0].phone || knownBad[0].name || knownBad[0].id;
+      return { ok: false, skipped: true, message: '已跳过，请重新登录', label, items: knownBad.map((a) => ({ accountId: a.id, label: a.remark || a.phone || a.name || a.id, phone: a.phone || '', stage: 'skipped', message: '已跳过，请重新登录', done: true, ok: false, skipped: true })) };
+    }
     const cfg = getConfig();
     const conc = Math.max(1, Math.min(4, Number(cfg.accounts?.headlessConcurrency ?? 2) || 2));
-    const res = headlessRunner.startBatch({ accounts: targets, activityCode, includeDaily, concurrency: conc });
+    const res = headlessRunner.startBatch({ accounts: runnable.length > 0 ? runnable : targets, activityCode, includeDaily, concurrency: conc });
     state.community.running = true;
     const raw = headlessRunner.tasks.get(res.taskId);
     void raw?.promise?.then((out) => {

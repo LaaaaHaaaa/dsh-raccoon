@@ -208,6 +208,7 @@ export async function runHeadlessCommunityForAccount(account, activityCode = '20
   precheckModel = true,
   onStage,
   signal = undefined,
+  pool = null,
 } = {}) {
   const code = String(activityCode || '2026-winter');
   const report = (stage, message, extra = {}) => {
@@ -237,7 +238,19 @@ export async function runHeadlessCommunityForAccount(account, activityCode = '20
   if (precheckModel) {
     const mp = await probeModelPermission(account, baseUrl, { logger });
     if (!mp.ok && (mp.kind === 'forbidden' || mp.kind === 'auth' || mp.kind === 'quota')) {
-      return { ok: false, skipped: mp.kind === 'forbidden', precheckFailed: true, reason: mp.kind, engine: 'headless', message: mp.message };
+      const shortMsg = mp.message || (mp.kind === 'quota' ? '已跳过，积分不足' : '已跳过，请重新登录');
+      report('skipped', shortMsg);
+      // 写入账号池，让面板刷新后立即识别该账号不符合条件并隐藏其打卡按钮
+      if (typeof pool === 'object' && pool?.update) {
+        if (mp.kind === 'forbidden' || mp.kind === 'auth') {
+          void pool.update(account.id, {
+            lastError: '模型权限受限，需重新登录',
+            lastProbe: { outcome: 'model-forbidden', message: '模型权限受限', atMs: Date.now() },
+          }).catch(() => {});
+        }
+      }
+      account.modelForbidden = mp.kind !== 'quota';
+      return { ok: false, skipped: true, precheckFailed: true, needsRelogin: mp.kind !== 'quota', reason: mp.kind, engine: 'headless', message: shortMsg };
     }
   }
 
@@ -537,6 +550,7 @@ export function createHeadlessBatchRunner({ getConfig, logger, pool } = {}) {
       logger,
       timeoutMs,
       signal: controller.signal,
+      pool,
       onStage: ({ stage, message }) => {
         if (taskItem.skippedManually) return;
         taskItem.stage = stage;

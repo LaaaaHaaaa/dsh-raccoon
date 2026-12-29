@@ -94,14 +94,15 @@ export async function probeModelPermission(account, baseUrl, { logger, fetchImpl
         ok: false,
         kind: 'forbidden',
         code: code || 200114,
-        message: `模型调用被上游拒绝（403 code=${code || 200114}：${msg}）。该账号积分/查询正常但模型会话权限异常，需重新登录该手机号恢复模型权限后再打卡`,
+        message: '已跳过，请重新登录',
+        shortMessage: '已跳过，请重新登录',
       };
     }
     if (code === 1000007 || /积分.*不足|请充值/.test(msg)) {
-      return { ok: false, kind: 'quota', code: 1000007, message: `该账号可用积分不足，模型调用被拒（${msg}）` };
+      return { ok: false, kind: 'quota', code: 1000007, message: '已跳过，积分不足', shortMessage: '已跳过，积分不足' };
     }
     if (res.status === 401 || code === 200001 || code === 200003) {
-      return { ok: false, kind: 'auth', message: `该账号登录态已失效（HTTP ${res.status} ${msg}），请重新登录` };
+      return { ok: false, kind: 'auth', message: '已跳过，请重新登录', shortMessage: '已跳过，请重新登录' };
     }
     return { ok: true, warning: `模型预检返回 HTTP ${res.status}，仍尝试执行` };
   } catch (error) {

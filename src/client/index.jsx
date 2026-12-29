@@ -347,7 +347,7 @@ function BatchProgressCard({ task, onTaskUpdate, onRefreshAfter }) {
                     style={{ color: !it.done ? 'var(--rc-muted)' : it.ok ? 'var(--rc-ok)' : isSkipped ? 'var(--rc-warn)' : 'var(--rc-err)', wordBreak: 'break-word' }}
                     title={it.message}
                   >
-                    {it.message || (it.done ? '' : '处理中…')}
+                    {it.message?.includes('200114') || it.message?.includes('模型调用被上游拒绝') ? '已跳过，请重新登录' : (it.message || (it.done ? '' : '处理中…'))}
                   </span>
                   <span className={`rc-status-badge ${badgeClass}`}>{badgeClass === 'running' && <span className="rc-dot rc-dot-ok rc-dot-pulse" style={{ marginRight: 5 }} />}{badgeText}</span>
                   <span style={{ minWidth: 58, textAlign: 'right' }}>
@@ -411,7 +411,18 @@ function formatPointsExpiry(batch) {
 function needsRelogin(account) {
   if (!account || account.disabled) return false;
   if (account.expiresInSec <= 0) return true;
+  if (account.modelForbidden || /模型权限受限|模型调用被拒|200114/.test(String(account.lastError || ''))) return true;
   return /重新登录|登录已失效|令牌已过期|token.*invalid|sign.?in/i.test(String(account.lastError || account.lastAliveMessage || ''));
+}
+
+/** 该账号当前是否具备执行社区打卡的条件（已停用/需重登/模型权限受限/活动未开放的不显示打卡按钮）。 */
+function canRunCommunity(account, cal) {
+  if (!account || account.disabled) return false;
+  if (needsRelogin(account)) return false;
+  if (account.expiresInSec <= 0) return false;
+  // cal 尚未返回时默认视为可尝试（若活动未开放由后端提示），但明确返回非 active 则不显示
+  if (cal && cal.activityStatus && cal.activityStatus !== 'active') return false;
+  return true;
 }
 
 function accountStatus(account) {
@@ -1025,8 +1036,8 @@ function AccountsTab({
 
   const rowStatusLine = (account) => {
     if (account.disabled) return <Row gap="0.4rem" align="center" wrap><span className="rc-faint">已停用，不参与请求</span><Tag tone={keepAliveCapability(account).tone} title={keepAliveCapability(account).hint}>{keepAliveCapability(account).label}{!keepAliveCapability(account).renewable ? '·到期需重登' : ''}</Tag></Row>;
-    if (account.modelForbidden || /模型调用被拒/.test(String(account.lastError || ''))) {
-      return <span className="rc-warn-text" title="模型接口返回 403 code=200114（令牌会话与设备绑定异常），积分和查询正常，但社区打卡需重新登录该手机号后恢复模型权限">模型权限受限 · 点「重新登录」</span>;
+    if (account.modelForbidden || /模型权限受限|模型调用被拒|200114/.test(String(account.lastError || ''))) {
+      return <span className="rc-warn-text">模型权限受限，需重新登录</span>;
     }
     if (needsRelogin(account)) return <span className="rc-err-text" title={account.lastError || ""}>{account.expiresInSec <= 0 ? '令牌已过期 · 需重新登录' : (account.lastError || '需重新登录').slice(0, 34)}</span>;
     if (account.lastError) return <span className="rc-warn-text" title={account.lastError}>{account.lastError.slice(0, 34)}</span>;
@@ -1192,7 +1203,7 @@ function AccountsTab({
                     {needsRelogin(account) ? (
                       <Button size="sm" variant="subtle" onClick={() => { setAddTab('browser'); setAddOpen(true); }}>重新登录</Button>
                     ) : null}
-                    {!needsRelogin(account) ? (
+                    {canRunCommunity(account, cal) ? (
                       <Button
                         size="sm"
                         variant={cal?.done ? 'ghost' : 'subtle'}
@@ -1330,8 +1341,10 @@ function CheckinTab({ state, reload, settings, setNotice }) {
         method: 'POST',
         body: { accountIds: accountIds || null, activityCode, includeDaily: false },
       });
-      if (!out.ok && out.message) {
-        setNotice?.({ kind: 'warn', text: out.message });
+      if (!out.ok) {
+        setNotice?.({ kind: 'info', text: out.message || '已跳过，请重新登录' });
+        await loadOverview({ silent: true });
+        await reload({ force: true });
       } else if (out.taskId) {
         setBatchTask(out.task || null);
         watch(out.taskId);
@@ -1341,7 +1354,7 @@ function CheckinTab({ state, reload, settings, setNotice }) {
     } finally {
       setBusyId('');
     }
-  }, [setNotice, setBatchTask, watch]);
+  }, [setNotice, setBatchTask, watch, loadOverview, reload]);
 
   const runDailyOnly = useCallback(async (accountIds = null) => {
     const key = accountIds && accountIds.length === 1 ? `${accountIds[0]}:daily` : '__all:daily';
@@ -1398,7 +1411,7 @@ function CheckinTab({ state, reload, settings, setNotice }) {
   const activeCount = activeAccounts.length;
   const doneCommunity = accounts.filter((a) => ovById[a.id]?.calendar?.done).length;
   const claimedDaily = accounts.filter((a) => ovById[a.id]?.daily?.status === 'claimed').length;
-  const undoneIds = activeAccounts.filter((a) => ovById[a.id]?.calendar?.done === false && ovById[a.id]?.calendar?.activityStatus === 'active').map((a) => a.id);
+  const undoneIds = activeAccounts.filter((a) => canRunCommunity(a, ovById[a.id]?.calendar) && ovById[a.id]?.calendar?.done === false).map((a) => a.id);
   const batchRunning = batchTask?.status === 'running';
 
   return (
@@ -1419,15 +1432,16 @@ function CheckinTab({ state, reload, settings, setNotice }) {
             </div>
             <Row gap="0.4rem" wrap>
               <Button size="sm" variant="ghost" loading={loading} onClick={() => { void loadOverview(); }}>刷新状态</Button>
-              <Button
-                size="sm"
-                variant="primary"
-                loading={batchRunning || busyId === '__all:community'}
-                disabled={activeCount === 0}
-                onClick={() => { void startCommunity(undoneIds.length > 0 ? undoneIds : activeAccounts.map((a) => a.id), 'community'); }}
-              >
-                {batchRunning ? '后台打卡中…' : (undoneIds.length > 0 ? `一键打卡（${undoneIds.length} 个未打卡）` : '一键打卡')}
-              </Button>
+              {undoneIds.length > 0 ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={batchRunning || busyId === '__all:community'}
+                  onClick={() => { void startCommunity(undoneIds, 'community'); }}
+                >
+                  {batchRunning ? '打卡中…' : `一键打卡（${undoneIds.length} 个未打卡）`}
+                </Button>
+              ) : null}
             </Row>
           </Row>
           <Row gap="0.8rem" wrap align="center">
@@ -1471,8 +1485,8 @@ function CheckinTab({ state, reload, settings, setNotice }) {
             const daily = ov?.daily;
             const taskItem = taskByAccount[account.id];
             const isRunningThis = Boolean(taskItem && !taskItem.done);
-            const isBatchOtherRunning = batchRunning && !taskItem;
-            const mf = Boolean(account.modelForbidden) || /模型调用被拒/.test(String(account.lastError || ''));
+            const isBlocked = !account.disabled && needsRelogin(account) && !account.expiresAtExpired && !(account.expiresInSec <= 0) && (account.modelForbidden || /模型权限受限|模型调用被拒|200114/.test(String(account.lastError || '')));
+            const canRun = canRunCommunity(account, cal) && !cal?.done;
 
             return (
               <div key={account.id} className="rc-checkin-row">
@@ -1501,34 +1515,35 @@ function CheckinTab({ state, reload, settings, setNotice }) {
                     </span>
                   </div>
                   {taskItem ? (
-                    <span style={{ color: taskItem.done ? (taskItem.ok ? 'var(--rc-ok)' : 'var(--rc-err)') : 'var(--rc-muted)' }} title={taskItem.message}>
+                    <span style={{ color: taskItem.done ? (taskItem.ok ? 'var(--rc-ok)' : 'var(--rc-warn)') : 'var(--rc-muted)' }} title={taskItem.message}>
                       {isRunningThis && <span className="rc-dot rc-dot-ok rc-dot-pulse" style={{ marginRight: 5 }} />}
-                      {taskItem.message}
+                      {taskItem.ok && taskItem.message?.includes('今天已打卡') ? '已打卡' : taskItem.message}
                     </span>
-                  ) : mf ? (
-                    <span className="rc-warn-text">模型权限受限（403），该号暂时无法跑模型</span>
+                  ) : isBlocked ? (
+                    <span className="rc-warn-text">已跳过，请重新登录</span>
                   ) : null}
                 </div>
                 <div className="rc-row-actions">
-                  <Button
-                    size="sm"
-                    variant={cal?.done ? 'ghost' : 'subtle'}
-                    disabled={account.disabled || cal?.done || isRunningThis || isBatchOtherRunning}
-                    loading={isRunningThis || busyId === `${account.id}:community`}
-                    onClick={() => { void startCommunity([account.id], 'community'); }}
-                  >
-                    {isRunningThis ? '打卡中…' : cal?.done ? '已打卡' : '后台打卡'}
-                  </Button>
-                  {daily?.claimable ? (
-                    <Button size="sm" variant="subtle" loading={busyId === `${account.id}:daily`} disabled={account.disabled || busyId !== '' || batchRunning} onClick={() => { void runDailyOnly([account.id]); }}>领积分</Button>
+                  {canRun ? (
+                    <Button
+                      size="sm"
+                      variant="subtle"
+                      disabled={isRunningThis}
+                      loading={isRunningThis}
+                      onClick={() => { void startCommunity([account.id], 'community'); }}
+                    >
+                      {isRunningThis ? '打卡中…' : '后台打卡'}
+                    </Button>
                   ) : null}
-                  {captchaRowId === account.id ? null : (
-                    daily?.claimable ? <Button size="sm" variant="ghost" disabled={account.disabled || busyId !== ''} onClick={() => setCaptchaRowId(account.id)}>手动填码</Button> : null
-                  )}
-                  {captchaRowId === account.id ? (
-                    <Stack gap="0.25rem" style={{ minWidth: '10rem' }}>
-                      <CaptchaInput onSubmit={(v) => { setCaptchaRowId(''); void claimWithCaptcha(account, v); }} onCancel={() => setCaptchaRowId('')} disabled={busyId !== ''} />
-                    </Stack>
+                  {daily?.claimable && !account.disabled ? (
+                    <>
+                      <Button size="sm" variant="subtle" loading={busyId === `${account.id}:daily`} disabled={busyId !== '' || batchRunning} onClick={() => { void runDailyOnly([account.id]); }}>领积分</Button>
+                      {captchaRowId !== account.id ? (
+                        <Button size="sm" variant="ghost" disabled={busyId !== ''} onClick={() => setCaptchaRowId(account.id)}>手动填码</Button>
+                      ) : (
+                        <CaptchaInput onSubmit={(v) => { setCaptchaRowId(''); void claimWithCaptcha(account, v); }} onCancel={() => setCaptchaRowId('')} disabled={busyId !== ''} />
+                      )}
+                    </>
                   ) : null}
                 </div>
               </div>
@@ -2115,9 +2130,17 @@ function RaccoonSettingsPage(props) {
     setBusy(key, true, { __progressText: '' });
     setNotice(null);
     try {
+      const eligibleIds = ids.filter((id) => {
+        const a = state?.accounts?.find((x) => x.id === id);
+        return canRunCommunity(a, overviewMap?.[id]?.calendar);
+      });
+      if (eligibleIds.length === 0) {
+        setNotice({ kind: 'info', text: '已跳过，请重新登录' });
+        return;
+      }
       const out = await api('/checkin/batch', {
         method: 'POST',
-        body: { accountIds: ids, activityCode: '2026-winter', includeDaily: false },
+        body: { accountIds: eligibleIds, activityCode: '2026-winter', includeDaily: false },
       });
       if (out.taskId) {
         setAccountsBatch(out.task || null);

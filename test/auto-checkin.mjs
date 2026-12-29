@@ -114,7 +114,8 @@ const mpForbidden = await probeModelPermission(
 );
 assert.equal(mpForbidden.ok, false);
 assert.equal(mpForbidden.kind, 'forbidden');
-assert.match(mpForbidden.message, /200114/);
+assert.equal(mpForbidden.message, '已跳过，请重新登录');
+assert.equal(mpForbidden.kind, 'forbidden');
 
 const mpOk = await probeModelPermission(
   { id: 'j1', name: 'Jayden', accessToken: 'tok-jayden', device: { os: 'linux', arch: 'x64' } },

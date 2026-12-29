@@ -623,7 +623,7 @@ export function createRaccoonRoutesHandler(deps) {
               const probe = { outcome, message: redact(error?.message ?? String(error)), atMs: Date.now(), latencyMs: Date.now() - started };
               await pool.update(id, {
                 lastProbe: probe,
-                ...(outcome === 'model-forbidden' ? { lastError: '模型调用被拒（200114），需重新登录后打卡' } : {}),
+                ...(outcome === 'model-forbidden' ? { lastError: '模型权限受限，需重新登录' } : {}),
                 ...(outcome === 'rate-limited' ? { coolUntil: Date.now() + 5 * 60_000 } : {}),
                 ...(outcome === 'rejected' ? { disabled: true } : {}),
               });
