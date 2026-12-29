@@ -17,7 +17,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { ENDPOINTS } from './upstream.js';
+import { ENDPOINTS, isIamToken } from './upstream.js';
+import { modelForbiddenMessageOf } from './accounts.js';
 
 export const DESKTOP_CDP_PORT = Number(process.env.RACCOON_CDP_PORT || 19222);
 export const DEFAULT_ACTIVITY_CODES = ['2026-winter'];
@@ -171,8 +172,12 @@ function appPaths() {
 }
 
 function isDesktopRunning() {
+  // 只匹配主进程可执行文件路径且排除 helper（旧写法匹配 'office-raccoon' 会命中 helper 的 --user-data-dir，
+  // 导致主进程退出后 isDesktopRunning() 仍为 true，open -n 因单实例锁退到旧实例从而丢失调试端口）。
   try {
-    const out = execFileSync('pgrep', ['-f', 'office-raccoon|MacOS/商汤小浣熊'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+    const out = execFileSync('sh', ['-c', "ps -eo pid=,args= | awk '/Contents\\/MacOS\\// && $0 ~ /(商汤小浣熊|office-raccoon)/ && $0 !~ /awk/ { print $1 }'"], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).toString().trim();
     return out.length > 0;
   } catch { return false; }
 }
@@ -193,7 +198,13 @@ export async function ensureDesktopCdp({ logger, allowRestart = true } = {}) {
     if (!allowRestart) throw new Error('桌面客户端未开启调试端口，重启一次客户端即可支持按账号自动打卡');
     logger?.info?.('dsh-raccoon: 重启桌面客户端以开启调试端口…');
     try { execFileSync('osascript', ['-e', `quit app "${name}"`], { timeout: 15_000 }); } catch {}
-    for (let i = 0; i < 15 && isDesktopRunning(); i++) await new Promise((r) => setTimeout(r, 1000));
+    for (let i = 0; i < 20 && isDesktopRunning(); i++) await new Promise((r) => setTimeout(r, 500));
+    if (isDesktopRunning()) {
+      try {
+        execFileSync('pkill', ['-f', `${bin}`], { timeout: 5000 });
+        for (let i = 0; i < 10 && isDesktopRunning(); i++) await new Promise((r) => setTimeout(r, 500));
+      } catch {}
+    }
   }
   // macOS 用 open 启动才能脱离当前进程组存活；非 mac 兜底 spawn。
   if (process.platform === 'darwin') {
@@ -279,25 +290,32 @@ export async function switchDesktopAccount(target, { logger, port = DESKTOP_CDP_
   };
 
   const writeToken = (token) => {
-    const payload = `${JSON.stringify({ access_token: token, office_identity: 'personal' }, null, 2)}\n`;
+    // 对齐官方 boxAgentAuthFile.js：IAM token 不写 refresh_token，非 IAM 且有 refresh_token 时写入。
+    const rt = !isIamToken(token) ? String(target.refreshToken || '').trim() : '';
+    const doc = { access_token: token, ...(rt ? { refresh_token: rt } : {}), office_identity: target.orgCode || 'personal' };
+    const payload = `${JSON.stringify(doc, null, 2)}\n`;
     writeAuthFileAtomic(authPath, payload);
   };
 
   const current = await readDesktopAuth().catch(() => null);
   if (target.uid && current?.accountId && String(current.accountId) === String(target.uid)) {
-    return {
-      authPath,
-      alreadyDesktop: true,
-      restore: async () => {},
-    };
+    // 桌面本来就是这个号：也要确认渲染进程确实拿着这个 token（防止上次异常残留导致界面仍是旧号）
+    const pageOk = await ensureRendererUsesToken(target.accessToken, port, logger);
+    if (pageOk) {
+      return {
+        authPath,
+        alreadyDesktop: true,
+        restore: async () => {},
+      };
+    }
   }
 
   writeToken(target.accessToken);
   let switched = null;
-  for (let attempt = 0; attempt < 16; attempt++) {
+  for (let attempt = 0; attempt < 24; attempt++) {
     switched = await readDesktopAuth().catch(() => null);
     if (switched?.accessToken && (!target.uid || String(switched.accountId) === String(target.uid))) break;
-    await new Promise((r) => setTimeout(r, 1800));
+    await new Promise((r) => setTimeout(r, 1200));
   }
   if (!switched?.accessToken || (target.uid && String(switched.accountId) !== String(target.uid))) {
     // 切不过去必须立刻还原原文件
@@ -307,6 +325,9 @@ export async function switchDesktopAccount(target, { logger, port = DESKTOP_CDP_
     throw new Error(`桌面客户端未能切换到账号 ${target.name || target.uid || ''}（返回 ${switched?.accountId || '未知'}）`);
   }
   logger?.info?.(`dsh-raccoon: 桌面客户端已切换到 ${target.name || target.uid}（原桌面账号 ${current?.accountId || '无'}）`);
+
+  // 等渲染进程重新加载并把新 token 同步进前端 store（官方 assertCredential 触发的重挂载在此完成）
+  await ensureRendererUsesToken(switched.accessToken, port, logger);
 
   return {
     authPath,
@@ -331,7 +352,39 @@ export async function switchDesktopAccount(target, { logger, port = DESKTOP_CDP_
         logger?.warn?.(`dsh-raccoon: 恢复桌面原账号失败（请手动确认桌面登录态）：${error?.message ?? error}`);
       }
     },
-  };
+};
+
+/**
+ * 确认渲染页面已稳定加载，并且页面发出的网络请求用的是当前目标 token（而不是旧账号缓存的 token）。
+ * 同时校验页面上没有「重新登录 / 登录已失效」遮罩卡住。
+ */
+async function ensureRendererUsesToken(expectedToken, port, logger) {
+  const deadline = Date.now() + 25_000;
+  while (Date.now() < deadline) {
+    let conn = null;
+    try {
+      conn = await connectDesktopPage(port);
+      const state = await conn.evalJs(`(async () => {
+        try {
+          const auth = await window.desktopClient.getWebAuth();
+          if (!auth?.accessToken || auth.accessToken !== ${JSON.stringify(expectedToken)}) return { match: false };
+          if (document.readyState !== 'complete' && document.readyState !== 'interactive') return { match: false, loading: true };
+          const r = await fetch('/api/web/office/v3/setting_info', { headers: { Authorization: 'Bearer ' + auth.accessToken } }).then(x => x.status).catch(() => 0);
+          return { match: r === 200, status: r };
+        } catch (e) {
+          return { match: false, err: String(e?.message || e) };
+        }
+      })()`).catch(() => null);
+      if (state?.match) return true;
+    } catch {}
+    finally {
+      try { conn?.ws?.close(); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  logger?.warn?.('dsh-raccoon: 等待渲染页面同步新 token 超时（继续尝试，可能页面仍在加载）');
+  return false;
+}
 }
 
 /** 滑块轨迹：慢逼近 → 加速 → 犹豫 → 静止帧 → 末端甩鞭（避免平滑曲线被判机器指纹）。 */
@@ -541,13 +594,114 @@ export async function runDailyClaimPopupOnDesktop(account, baseUrl, { logger, ti
 /** 检测当前桌面客户端页面是否出现模型权限 403 / 致命会话失败提示（用于快速止损，避免空等超时）。 */
 async function probeDesktopTurnFailure(evalJs) {
   return evalJs(`(() => {
-    const txt = document.body?.innerText || '';
-    const m = txt.match(/当前账号无权访问该模型或接口（?(\\d{3})）?|当前请求无权访问模型服务/);
-    if (m) return { failed: true, kind: 'forbidden', reason: m[0].slice(0, 80) };
-    const errSection = Array.from(document.querySelectorAll('section[aria-label]')).find(s => /出错|失败/.test(s.getAttribute('aria-label') || ''));
-    if (errSection && /登录态已过期|重新登录/.test(errSection.innerText || '')) return { failed: true, kind: 'auth', reason: (errSection.innerText || '').slice(0, 80) };
+    // 只看当前可见的报错区块，避免后台/历史缓存 DOM 里的旧报错被误判成当前会话失败
+    const sections = Array.from(document.querySelectorAll('section[aria-label], [role="alert"]')).filter(el => el.getClientRects().length > 0);
+    for (const s of sections) {
+      const label = s.getAttribute('aria-label') || '';
+      const body = (s.innerText || '').slice(0, 300);
+      if ((label === '本次回答出错' || /出错|失败/.test(label)) && /当前账号无权访问该模型|当前请求无权访问模型服务|403/.test(body)) {
+        return { failed: true, kind: 'forbidden', reason: body.slice(0, 80) };
+      }
+      if (/登录态已过期|重新登录/.test(body)) {
+        return { failed: true, kind: 'auth', reason: body.slice(0, 80) };
+      }
+    }
     return null;
   })()`).catch(() => null);
+}
+
+/** 关闭积分领取卡片或残留验证码弹窗，避免遮挡/拦截社区案例的发送按钮。 */
+async function dismissBlockingPopups(evalJs) {
+  await evalJs(`(() => {
+    try {
+      const sec = Array.from(document.querySelectorAll('section[aria-label]')).find(s => {
+        const l = s.getAttribute('aria-label') || '';
+        return (l.includes('积分待领取') || l.includes('积分已到账')) && s.getClientRects().length;
+      });
+      if (sec) {
+        const closeBtn = sec.querySelector('button[aria-label*="关闭"], button[aria-label*="Close"]');
+        if (closeBtn) closeBtn.click();
+      }
+      const cap = document.getElementById('aliyunCaptcha-window-popup');
+      if (cap && cap.getClientRects().length && getComputedStyle(cap).visibility !== 'hidden') {
+        const x = cap.querySelector('.aliyunCaptcha-btn-close, [class*="close"], button[aria-label*="关闭"]');
+        if (x) x.click();
+      }
+      return true;
+    } catch { return false; }
+  })()`).catch(() => {});
+}
+
+/**
+ * 切号前做一次极轻量模型权限探测（max_tokens=1）：
+ * 识别该 token 是否被上游以 403 code=200114「当前请求无权访问模型服务」拒绝。
+ */
+export async function probeModelPermission(account, baseUrl, { logger, fetchImpl = fetch } = {}) {
+  const token = account.accessToken;
+  const dev = account.device || {};
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'X-Client-Name': '@raccoon/office-desktop',
+    'X-Client-Platform': `desktop-${dev.os || 'macos'}-${dev.arch || 'arm64'}`,
+    'X-Client-Version': 'v1.3.7',
+  };
+  try {
+    const res = await fetchImpl(`${String(baseUrl || 'https://xiaohuanxiong.com').replace(/\/+$/, '')}${ENDPOINTS.chatCompletions}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model: 'sn-sensenova-6-9-flash', stream: false, max_tokens: 1, messages: [{ role: 'user', content: '1' }] }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const text = await res.text();
+    let payload = null;
+    try { payload = JSON.parse(text); } catch {}
+    if (res.status === 200 && !payload?.error) return { ok: true };
+    const code = Number(payload?.error?.code ?? payload?.code ?? 0);
+    const msg = String(payload?.error?.message || payload?.message || text.slice(0, 120));
+    if (res.status === 403 && (code === 200114 || /无权访问模型|模型服务|无权访问该模型/.test(msg))) {
+      logger?.warn?.(`dsh-raccoon: 预检发现 ${account.name || account.phone || account.id} 模型调用被上游 403 拒绝（code=${code || 200114}）`);
+      return {
+        ok: false,
+        kind: 'forbidden',
+        code: code || 200114,
+        message: `该账号模型调用被上游拒绝（403 code=${code || 200114}：${msg}）。它的积分/资料接口正常但模型会话权限异常（原因为导入的令牌会话与设备绑定不一致），需要重新登录一次该手机号恢复模型权限后再打卡`,
+      };
+    }
+    if (code === 1000007 || /积分.*不足|请充值/.test(msg)) {
+      return { ok: false, kind: 'quota', code: 1000007, message: `该账号可用积分不足，模型调用被拒（${msg}），社区案例需扣积分执行` };
+    }
+    if (res.status === 401 || code === 200001 || code === 200003) {
+      return { ok: false, kind: 'auth', message: `该账号登录态已失效（HTTP ${res.status} ${msg}），请重新登录` };
+    }
+    return { ok: true, warning: `模型预检返回 HTTP ${res.status}，仍尝试客户端打卡` };
+  } catch (error) {
+    return { ok: true, warning: `预检网络异常（${error?.message || error}），继续尝试` };
+  }
+}
+
+export function recordModelForbidden(account, pool) {
+  const label = '模型调用被拒（200114），需重新登录后打卡';
+  if (pool?.update) {
+    void pool.update(account.id, {
+      lastError: label,
+      lastProbe: { outcome: 'model-forbidden', message: label, atMs: Date.now() },
+    }).catch(() => {});
+  } else {
+    account.lastProbe = { outcome: 'model-forbidden', message: label, atMs: Date.now() };
+    account.lastError = label;
+  }
+}
+
+function clearModelForbidden(account, pool) {
+  if (account?.lastProbe?.outcome !== 'model-forbidden') return;
+  if (pool?.update) {
+    void pool.update(account.id, { lastError: '', lastProbe: { outcome: 'ok', message: '模型调用正常', atMs: Date.now() } }).catch(() => {});
+  } else {
+    account.lastProbe = { outcome: 'ok', message: '模型调用正常', atMs: Date.now() };
+    account.lastError = '';
+  }
 }
 
 /** 不持锁的内部原语：在当前桌面已登录该账号的前提下跑一次单个活动的官方案例打卡。 */
@@ -566,6 +720,13 @@ async function runOneActivityOnCurrentDesktopInner(token, baseUrl, deviceId, inf
   if (!task?.example_id) return { ok: false, activityCode: info.activityCode, status: 'unavailable', message: '今日无可用活动案例' };
 
   await ensureDesktopCdp({ logger });
+  {
+    const pre = await connectDesktopPage(port).catch(() => null);
+    if (pre) {
+      await dismissBlockingPopups(pre.evalJs);
+      pre.ws.close();
+    }
+  }
   const link = `office-raccoon://scenario/?exampleId=${encodeURIComponent(task.example_id)}&source=checkin`;
   // 关键修复：只唤起一次深链，绝不因草稿未就绪而重复 open 堆叠草稿会话。
   try { execFileSync('open', [link], { timeout: 15_000 }); } catch {}
@@ -576,18 +737,24 @@ async function runOneActivityOnCurrentDesktopInner(token, baseUrl, deviceId, inf
     for (let i = 0; i < 45; i++) {
       await new Promise((r) => setTimeout(r, 1000));
       const res = await evalJs(`(() => {
-        // 若页面在发送前就出现了 403 权限报错，直接停止点击避免空耗
-        const err = Array.from(document.querySelectorAll('section[aria-label]')).find(s => (s.getAttribute('aria-label') || '') === '本次回答出错' || /无权访问该模型/.test(s.innerText || ''));
-        const btn = Array.from(document.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === '发送' && !b.disabled);
-        const ed = document.querySelector('.desktop-composer [contenteditable=true], [contenteditable=true]');
+        // 只判定当前可见的报错卡片（过滤历史/隐藏 DOM 的旧报错，防误杀）
+        const err = Array.from(document.querySelectorAll('section[aria-label]')).find(s =>
+          s.getClientRects().length > 0 &&
+          ((s.getAttribute('aria-label') || '') === '本次回答出错' || /无权访问该模型/.test(s.innerText || '')) &&
+          (s.innerText || '').length < 400
+        );
+        const visibleBtns = Array.from(document.querySelectorAll('button[aria-label="发送"]')).filter(b => b.getClientRects().length && !b.disabled);
+        const btn = visibleBtns[visibleBtns.length - 1] || null;
+        const editors = Array.from(document.querySelectorAll('.desktop-composer [contenteditable=true], [contenteditable=true]')).filter(e => e.getClientRects().length);
+        const ed = editors[editors.length - 1] || null;
         const txt = ed ? ed.innerText : '';
-        if (err && i >= 2) return { failedBeforeSend: true };
+        if (err && i >= 8) return { failedBeforeSend: true, errText: (err.innerText || '').slice(0, 120) };
         if (!btn) return { clicked: false };
-        if (txt.trim() && btn.getClientRects().length) { btn.click(); return { clicked: true }; }
-        return { clicked: false };
+        if (txt.trim().length >= 15) { btn.click(); return { clicked: true, len: txt.trim().length }; }
+        return { clicked: false, len: txt.trim().length };
       })()`).catch(() => ({ clicked: false }));
       if (res?.failedBeforeSend) {
-        return { ok: false, failedFast: true, reason: 'forbidden', activityCode: info.activityCode, status: info.status, consecutiveDays: info.consecutiveDays, message: '客户端当前账号模型调用被拒（403），已跳过社区打卡（积分领取不受影响）' };
+        return { ok: false, failedFast: true, reason: 'forbidden', activityCode: info.activityCode, status: info.status, consecutiveDays: info.consecutiveDays, message: `已切换到该账号并打开打卡案例，但客户端会话报模型权限错误（403）并中止；若该号积分已领但模型仍被拒，需重新登录该号（${res.errText || '当前回答出错'}）` };
       }
       if (res?.clicked) { clicked = true; break; }
     }
@@ -607,7 +774,7 @@ async function runOneActivityOnCurrentDesktopInner(token, baseUrl, deviceId, inf
       if (polls >= 2 && Date.now() - lastUiFailCheck > 9_000) {
         lastUiFailCheck = Date.now();
         const fail = await probeDesktopTurnFailure(evalJs);
-        if (fail?.failed) {
+        if (fail?.failed && fail.kind === 'forbidden') {
           return {
             ok: false,
             failedFast: true,
@@ -615,9 +782,7 @@ async function runOneActivityOnCurrentDesktopInner(token, baseUrl, deviceId, inf
             activityCode: info.activityCode,
             status: after.status,
             consecutiveDays: after.consecutiveDays,
-            message: fail.kind === 'forbidden'
-              ? `客户端模型调用被拒（${fail.reason}），已停止等待；该账号需重新登录或换账号`
-              : `客户端会话失败（${fail.reason}），已停止等待`,
+            message: `已切换到该账号并发出打卡案例，但客户端模型调用被拒（${fail.reason}）——该账号模型会话权限异常，需重新登录该手机号后再打卡（积分领取不受影响）`,
           };
         }
       }
@@ -642,7 +807,7 @@ export async function runOneActivity(token, baseUrl, deviceId, info, opts = {}) 
   return withDesktopLock(() => runOneActivityOnCurrentDesktopInner(token, baseUrl, deviceId, info, opts));
 }
 
-/** 不持锁的内部原语：在当前桌面已登录该账号的前提下执行单个账号的社区打卡。 */
+/** 不持锁的内部原语：在当前桌面已登录该账号的前提下执行单个账号的社区打卡（调用方需已确认切号到 account）。 */
 async function runCommunityOnCurrentDesktopInner(account, activityCode, info, { baseUrl, getConfig, logger } = {}) {
   const token = account.accessToken;
   const deviceId = account.device?.deviceId || '';
@@ -650,37 +815,55 @@ async function runCommunityOnCurrentDesktopInner(account, activityCode, info, { 
     const reason = info.activityStatus !== 'active' ? `活动未在进行中（${info.activityStatus || '未知'}）` : `今日状态 ${info.status}`;
     return { ok: false, skipped: true, activityCode: info.activityCode, title: info.title, activityStatus: info.activityStatus, status: info.status, consecutiveDays: info.consecutiveDays, message: reason };
   }
-  const allowSwitch = (getConfig ? getConfig()?.accounts?.autoDesktopSwitchCheckin !== false : true);
   const cred = readDesktopCredential();
   const desktopToken = cred?.accessToken || '';
-  const needSwitch = desktopToken !== token;
-  if (needSwitch && !allowSwitch) {
-    return { ok: false, skipped: true, activityCode: info.activityCode, title: info.title, status: info.status, consecutiveDays: info.consecutiveDays, message: '该账号未登录桌面客户端（当前桌面为另一账号），自动切换桌面账号已关闭' };
+  if (desktopToken !== token) {
+    // 调用方（批量/单号包装）负责切号并传入；若直接进来发现不在目标号上则报错，绝不在错误账号上发案例！
+    return { ok: false, status: 'not-switched', activityCode: info.activityCode, message: `桌面客户端当前登录的不是该账号（${account.remark || account.phone || account.name || account.id}），已取消发送避免串号` };
   }
-  const session = needSwitch ? await switchDesktopAccount({ ...account, uid: account.uid || account.id }, { logger }) : null;
-  try {
-    return await runOneActivityOnCurrentDesktopInner(token, baseUrl, deviceId, info, { logger });
-  } finally {
-    if (session) await session.restore().catch(() => null);
-  }
+  return runOneActivityOnCurrentDesktopInner(token, baseUrl, deviceId, info, { logger });
 }
 
 /** 公开入口：对「指定的一个账号」执行社区打卡（全局桌面锁保护）。 */
-export async function runCommunityCheckinForAccount(account, activityCode, { baseUrl, getConfig, logger, switchDesktop = true, skipPrecheck = false } = {}) {
+export async function runCommunityCheckinForAccount(account, activityCode, { baseUrl, getConfig, logger, switchDesktop = true, skipPrecheck = false, skipModelPrecheck = false, pool } = {}) {
   return withDesktopLock(async () => {
     const token = account.accessToken;
     const deviceId = account.device?.deviceId || '';
     const code = String(activityCode || '2026-winter');
-    if (skipPrecheck) {
-      return runCommunityOnCurrentDesktopInner(account, code, { activityCode: code, title: code, activityStatus: 'active', status: 'today', consecutiveDays: 0, done: false, eligible: true }, { baseUrl, getConfig, logger });
-    }
-    const info = await probeActivity(token, baseUrl, code, deviceId).catch((e) => ({
-      activityCode: code, title: code, activityStatus: 'error', status: 'error', done: false, eligible: false, consecutiveDays: 0, message: String(e?.message || e),
-    }));
+    const info = skipPrecheck
+      ? { activityCode: code, title: code, activityStatus: 'active', status: 'today', consecutiveDays: 0, done: false, eligible: true }
+      : await probeActivity(token, baseUrl, code, deviceId).catch((e) => ({
+        activityCode: code, title: code, activityStatus: 'error', status: 'error', done: false, eligible: false, consecutiveDays: 0, message: String(e?.message || e),
+      }));
     if (info.done) {
       return { ok: true, already: true, activityCode: code, title: info.title, activityStatus: info.activityStatus, status: info.status, consecutiveDays: info.consecutiveDays, message: `今天已打卡（连续 ${info.consecutiveDays} 天）` };
     }
-    return runCommunityOnCurrentDesktopInner(account, code, info, { baseUrl, getConfig, logger });
+    if (!info.eligible) {
+      const reason = info.activityStatus !== 'active' ? `活动未在进行中（${info.activityStatus || '未知'}）` : `今日状态 ${info.status}`;
+      return { ok: false, skipped: true, activityCode: code, title: info.title, activityStatus: info.activityStatus, status: info.status, consecutiveDays: info.consecutiveDays, message: reason };
+    }
+    if (!skipModelPrecheck) {
+      const mp = await probeModelPermission(account, baseUrl, { logger });
+      if (!mp.ok) {
+        if (mp.kind === 'forbidden') recordModelForbidden(account, pool);
+        return { ok: false, skipped: true, precheckFailed: true, reason: mp.kind, activityCode: code, title: info.title, activityStatus: info.activityStatus, status: info.status, consecutiveDays: info.consecutiveDays, message: mp.message };
+      }
+      clearModelForbidden(account, pool);
+    }
+    const allowSwitch = switchDesktop && (getConfig ? getConfig()?.accounts?.autoDesktopSwitchCheckin !== false : true);
+    const cred = readDesktopCredential();
+    const needSwitch = cred?.accessToken !== token;
+    if (needSwitch && !allowSwitch) {
+      return { ok: false, skipped: true, activityCode: info.activityCode, title: info.title, status: info.status, consecutiveDays: info.consecutiveDays, message: '该账号未登录桌面客户端（当前桌面为另一账号），自动切换桌面账号已关闭' };
+    }
+    const session = needSwitch ? await switchDesktopAccount({ ...account, uid: account.uid || account.id }, { logger }) : null;
+    try {
+      const out = await runOneActivityOnCurrentDesktopInner(token, baseUrl, deviceId, info, { logger });
+      if (out.reason === 'forbidden') recordModelForbidden(account, pool);
+      return out;
+    } finally {
+      if (session) await session.restore().catch(() => null);
+    }
   });
 }
 
@@ -720,20 +903,47 @@ export async function runDailyClaimForAccount(account, { upstream, getConfig, lo
  * 对每个账号：切一次桌面 → 在同一桌面登录态下完成积分领取 + 社区打卡 → 本号做完再切下一个号 → 最后统一恢复原账号。
  * includeCommunity / includeDaily 可独立开关，互不绑定。
  */
-export async function runBatchForAccounts(accounts, { activityCode = '2026-winter', getConfig, logger, runCommunity = true, runDaily = true, onProgress } = {}) {
+export async function runBatchForAccounts(accounts, { activityCode = '2026-winter', getConfig, logger, pool, runCommunity = true, runDaily = true, onProgress } = {}) {
   return withDesktopLock(async () => {
     const baseUrl = getConfig ? getConfig().baseUrl : 'https://xiaohuanxiong.com';
     const results = [];
+    const initialAuthCandidates = desktopAuthCandidates().filter((p) => { try { return fs.existsSync(p); } catch { return false; } });
+    const initialAuthPath = initialAuthCandidates[0] || path.join(os.homedir(), 'Library/Application Support/office-raccoon/agent/config/auth.json');
+    const initialOriginalRaw = initialAuthCandidates.length ? fs.readFileSync(initialAuthPath, 'utf8') : null;
     let session = null; // 当前桌面临时切到的账号会话（用于最终统一恢复）
 
+    // 切号优化：两个临时目标账号之间直接切换，不要先恢复回「批次原账号」再切过去（那样每个号之间会触发两次页面重载）。
+    const allowSwitchCfg = getConfig()?.accounts?.autoDesktopSwitchCheckin !== false;
+    let originalSaved = false;
+
     const ensureOnAccount = async (account) => {
-      if (readDesktopCredential()?.accessToken === account.accessToken) return; // 桌面本来就是这个号
+      const cur = readDesktopCredential()?.accessToken || '';
+      if (cur === account.accessToken && (!session || session.targetAccessToken === account.accessToken)) {
+        // 桌面本来就是该号（无论原本就是还是刚切过来），直接复用
+        return;
+      }
+      // 需要切到新目标号：如果之前只是临时切了别的号，直接把 session 释放但不 restore（避免来回横跳写盘）
       if (session) {
-        await session.restore().catch(() => null);
+        session.abandonRestore = true;
         session = null;
       }
-      session = await switchDesktopAccount({ ...account, uid: account.uid || account.id }, { logger });
+      const s = await switchDesktopAccount({ ...account, uid: account.uid || account.id }, { logger });
+      originalSaved = true;
+      session = {
+        ...s,
+        targetAccessToken: account.accessToken,
+        // 若切号前桌面本来就是该目标号（例如原号 A -> 临时号 B 途中发现 B 就是原号，不太可能），按 s.restore 恢复
+        restore: s.alreadyDesktop ? s.restore : () => restoreOriginalAuth(),
+      };
     };
+
+    async function restoreOriginalAuth() {
+      if (initialOriginalRaw !== null && initialOriginalRaw !== undefined) {
+        writeAuthFileAtomic(initialAuthPath, initialOriginalRaw);
+        await new Promise((r) => setTimeout(r, 1200));
+        logger?.info?.('dsh-raccoon: 批量任务完成，已恢复批次开始前的桌面登录态');
+      }
+    }
 
     try {
       for (const account of accounts) {
@@ -749,16 +959,41 @@ export async function runBatchForAccounts(accounts, { activityCode = '2026-winte
           ? await probeActivity(account.accessToken, baseUrl, activityCode, account.device?.deviceId || '').catch(() => ({ done: false, eligible: false, status: 'error', activityStatus: 'error' }))
           : { done: false, eligible: false };
 
-        const needAnyDesktop = (dailyNeed.claimable && getConfig().accounts?.autoDesktopSwitchCheckin !== false)
-          || (commInfo.eligible && !commInfo.done && getConfig().accounts?.autoDesktopSwitchCheckin !== false);
+        let modelCheck = null;
+        if (commInfo.eligible && !commInfo.done) {
+          modelCheck = await probeModelPermission(account, baseUrl, { logger });
+          if (!modelCheck.ok) {
+            if (modelCheck.kind === 'forbidden') recordModelForbidden(account, pool);
+            else if (modelCheck.kind === 'auth') pool?.update?.(account.id, { lastError: modelCheck.message }).catch(() => {});
+          } else {
+            clearModelForbidden(account, pool);
+          }
+        }
 
+        const commWillRun = runCommunity && commInfo.eligible && !commInfo.done && (!modelCheck || modelCheck.ok);
+        const needAnyDesktop = (dailyNeed.claimable && allowSwitchCfg)
+          || (commWillRun && allowSwitchCfg);
+
+        let switchedOk = true;
         if (needAnyDesktop) {
           try {
             await ensureOnAccount(account);
           } catch (e) {
-            const msg = `桌面切换失败：${String(e?.message || e)}`;
+            switchedOk = false;
+            const msg = `桌面客户端切换到「${label}」失败：${String(e?.message || e)}`;
             if (dailyNeed.claimable) row.daily = { ok: false, status: 'error', points: dailyNeed.points || 300, message: msg };
             if (runCommunity) row.community = { ok: false, status: 'error', activityCode, message: msg };
+            results.push(row);
+            onProgress?.({ accountId: account.id, label, phase: 'done', result: row, total: accounts.length, done: results.length });
+            continue;
+          }
+          // 切完二次确认磁盘与主进程都是目标 token，绝不在别的号上执行
+          const actual = readDesktopCredential()?.accessToken || '';
+          if (actual !== account.accessToken) {
+            switchedOk = false;
+            const msg = `桌面切号校验未通过（期望 ${label}，桌面仍是其它账号），已停止本号操作避免串号`;
+            if (dailyNeed.claimable) row.daily = { ok: false, status: 'not-switched', points: dailyNeed.points || 300, message: msg };
+            if (runCommunity) row.community = { ok: false, status: 'not-switched', activityCode, message: msg };
             results.push(row);
             onProgress?.({ accountId: account.id, label, phase: 'done', result: row, total: accounts.length, done: results.length });
             continue;
@@ -766,13 +1001,18 @@ export async function runBatchForAccounts(accounts, { activityCode = '2026-winte
         }
 
         if (runDaily) {
-          row.daily = dailyNeed.claimable
+          row.daily = (dailyNeed.claimable && switchedOk)
             ? await runDailyOnCurrentDesktopInner(account, baseUrl, { logger }).catch((e) => ({ ok: false, status: 'error', points: dailyNeed.points || 300, message: String(e?.message || e) }))
             : { ok: dailyNeed.status === 'claimed', status: dailyNeed.status, points: dailyNeed.points || 0, message: dailyNeed.status === 'claimed' ? '今日积分已领取' : '今日暂无可领积分' };
         }
         if (runCommunity) {
-          row.community = await runCommunityOnCurrentDesktopInner(account, activityCode, commInfo, { baseUrl, getConfig, logger: logger })
-            .catch((e) => ({ ok: false, status: 'error', activityCode, message: String(e?.message || e) }));
+          if (modelCheck && !modelCheck.ok) {
+            row.community = { ok: false, skipped: true, precheckFailed: true, reason: modelCheck.kind, activityCode, title: commInfo.title, status: commInfo.status, consecutiveDays: commInfo.consecutiveDays, message: modelCheck.message };
+          } else {
+            row.community = await runCommunityOnCurrentDesktopInner(account, activityCode, commInfo, { baseUrl, getConfig, logger: logger })
+              .catch((e) => ({ ok: false, status: 'error', activityCode, message: String(e?.message || e) }));
+            if (row.community?.reason === 'forbidden') recordModelForbidden(account, pool);
+          }
           onProgress?.({ accountId: account.id, label, phase: 'community', result: row.community, total: accounts.length, done: results.length + 1 });
         }
         results.push(row);
@@ -826,7 +1066,7 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
         else summaryResults.push({ id: account.id, uid: account.uid || account.id, label: account.name || account.id, daily: { ok: st.status === 'claimed', status: st.status, points: st.points, message: st.status === 'claimed' ? '今日积分已领取' : '今日不可领' } });
       }
       if (needClaim.length > 0) {
-        const batch = await runBatchForAccounts(needClaim, { getConfig, logger, runCommunity: false, runDaily: true });
+        const batch = await runBatchForAccounts(needClaim, { getConfig, logger, pool, runCommunity: false, runDaily: true });
         summaryResults.push(...batch.results);
       }
       const out = { ok: true, ranAt: new Date().toISOString(), results: summaryResults };
@@ -863,12 +1103,18 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
           skippedRows.push({ id: account.id, label: account.name || account.id, community: info.done ? { ok: true, already: true, status: info.status, message: '今天已打卡' } : { ok: false, skipped: true, message: info.activityStatus !== 'active' ? '活动未在进行中' : `今日状态 ${info.status}` } });
           continue;
         }
+        // 自动轮预检模型权限：若已知 200114 被拒，直接跳过不弹窗（手动强制 force:true 也会走 runBatch 内的预检，给出准确原因）
+        const mfCached = modelForbiddenMessageOf(account);
+        if (mfCached) {
+          skippedRows.push({ id: account.id, label: account.remark || account.phone || account.name || account.id, community: { ok: false, skipped: true, message: `模型权限受限（200114），已跳过自动打卡避免反复弹草稿；重新登录该手机号后可恢复：${mfCached}` } });
+          continue;
+        }
         candidates.push(account);
       }
 
       let batch = { ok: true, results: [] };
       if (candidates.length > 0) {
-        batch = await runBatchForAccounts(candidates, { activityCode, getConfig, logger, runCommunity: true, runDaily: false });
+        batch = await runBatchForAccounts(candidates, { activityCode, getConfig, logger, pool, runCommunity: true, runDaily: false });
         for (const r of batch.results) {
           if (r.community && !r.community.ok && !r.community.already) {
             const prev = failBudget.get(r.id);
@@ -888,6 +1134,22 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
   }
 
   async function runOnce({ accountIds = null, activityCode = '2026-winter', includeDaily = true, includeCommunity = true, force = true } = {}) {
+    if (!includeDaily && !includeCommunity) return { ok: true, ranAt: new Date().toISOString(), results: [] };
+    // 手动触发（force:true）时合并成一次批量：每个目标账号只切一次桌面，积分与社区案例在同一登录态内依次完成，避免切两轮。
+    if (force && includeDaily && includeCommunity) {
+      await pool?.load?.().catch(() => undefined);
+      const all = (pool?.list?.() || []).filter((a) => !a.disabled);
+      const targets = Array.isArray(accountIds) && accountIds.length > 0 ? all.filter((a) => accountIds.includes(a.id)) : all;
+      if (targets.length === 0) return { ok: false, skipped: true, reason: '没有目标账号', results: [], ranAt: new Date().toISOString() };
+      const batch = await runBatchForAccounts(targets, { activityCode, getConfig, logger, pool, runCommunity: true, runDaily: true });
+      state.daily.running = false;
+      state.community.running = false;
+      state.daily.lastRunAt = batch.ranAt;
+      state.community.lastRunAt = batch.ranAt;
+      state.daily.lastResult = batch;
+      state.community.lastResult = batch;
+      return { ...batch, ok: true };
+    }
     const merged = [];
     if (includeDaily) {
       const r = await runDailyNow({ accountIds, force });

@@ -29,6 +29,7 @@ function paths() {
   return {
     statePath: `${os.tmpdir()}/raccoon-state-${process.pid}-${seq}.json`,
     filePath: `${os.tmpdir()}/raccoon-accounts-${process.pid}-${seq}.json`,
+    desktopBackupPath: `${os.tmpdir()}/raccoon-desktop-backup-${process.pid}-${seq}.json`,
   };
 }
 
@@ -527,7 +528,7 @@ await t('桌面端账号刷新后写回 auth.json（保键序、保未知字段�
     }
     return { code: 0, data: {} };
   } });
-  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths() });
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg, logger: null, ...paths(), desktopBackupPath: path.join(dir, 'backup.json') });
   await pool.upsert(makeAccount({ id: 'd1', uid: 'd1', source: 'desktop', expiresAt: Math.floor(Date.now() / 1000) + 60 }));
   await pool.refresh('d1', { force: true });
   const saved = JSON.parse(fs.readFileSync(authPath, 'utf8'));
@@ -535,7 +536,10 @@ await t('桌面端账号刷新后写回 auth.json（保键序、保未知字段�
   assert.equal(saved.data.refresh_token, 'new-rt');
   assert.equal(saved.data.keep_me, 'yes', '未知字段必须保留');
   assert.ok(saved.data.access_token !== 'old-token');
-  assert.ok(fs.existsSync(path.join(os.homedir(), '.dsh', 'raccoon-desktop-auth-backup.json')), '首次写回要留备份');
+  const backupFile = path.join(dir, 'backup.json');
+  assert.ok(fs.existsSync(backupFile), '首次写回要在隔离的 desktopBackupPath 留备份');
+  const bk = JSON.parse(fs.readFileSync(backupFile, 'utf8'));
+  assert.equal(bk.data.refresh_token, 'old-rt', '备份内容应是覆盖前的原始内容');
   delete process.env.RACCOON_AUTH_FILE;
   fs.rmSync(dir, { recursive: true, force: true });
 });

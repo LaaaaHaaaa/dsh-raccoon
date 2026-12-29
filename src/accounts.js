@@ -32,8 +32,18 @@ const QUOTA_FRESH_MS = 10 * 60_000;
 /** 探测结果里会硬性阻塞选号的类型：仅限凭据被拒（rejected）。限流走 coolUntil 精确到期。 */
 const PROBE_BLOCKING_OUTCOMES = new Set(['rejected']);
 /** 软降级（排最后但不一票否决）的探测结果：短时网络抖动/超时不能把所有账号全禁死。 */
-const PROBE_SOFT_DEMOTE_OUTCOMES = new Set(['failed', 'out-of-credit']);
+const PROBE_SOFT_DEMOTE_OUTCOMES = new Set(['failed', 'out-of-credit', 'model-forbidden']);
 const SOFT_DEMOTE_MS = 10 * 60_000;
+/** 模型权限被拒（200114）标记有效期：期内社区打卡预检直接跳过切桌面，避免空刷草稿；重登/测活成功后立即清除。 */
+export const MODEL_FORBIDDEN_TTL_MS = 30 * 60_000;
+
+export function modelForbiddenMessageOf(account) {
+  const p = account?.lastProbe;
+  if (p?.outcome === 'model-forbidden' && Date.now() - Number(p.atMs || 0) < MODEL_FORBIDDEN_TTL_MS) {
+    return String(p.message || '小浣熊模型调用被拒（403 code=200114）').slice(0, 200);
+  }
+  return '';
+}
 /** 临期积分窗口：3 天内到期的积分优先花。 */
 const EXPIRING_SOON_MS = 3 * 24 * 3600_000;
 /** 每次抓取积分批次账单的最大页数（防止账单异常时死循环）。 */
@@ -130,6 +140,7 @@ export function toAccountView(account) {
     lastUsedAt: account.lastUsedAt ?? 0,
     lastRefreshAt: account.lastRefreshAt ?? 0,
     lastError: account.lastError || '',
+    modelForbidden: Boolean(modelForbiddenMessageOf(account)),
     grantedDesktop: account.grantedDesktop === true,
     lastUsedReason: account.lastUsedReason || '',
     lastProbe: account.lastProbe ?? null,
@@ -221,6 +232,7 @@ export function createAccountPool({
   logger,
   statePath = process.env.RACCOON_STATE_FILE?.trim() || path.join(os.homedir(), '.dsh', 'dsh-raccoon-state.json'),
   filePath = process.env.RACCOON_ACCOUNTS_FILE?.trim() || path.join(os.homedir(), '.dsh', 'raccoon-accounts.json'),
+  desktopBackupPath = process.env.RACCOON_DESKTOP_BACKUP_FILE?.trim() || path.join(os.homedir(), '.dsh', 'raccoon-desktop-auth-backup.json'),
 }) {
   const fileStore = createFileStore(filePath);
   /** 插件状态：池开关与「当前选用」账号（不进凭据库，纯界面偏好）。 */
@@ -460,7 +472,11 @@ export function createAccountPool({
     accounts[index] = {
       ...accounts[index],
       lastProbe: { outcome, message: String(message || '').slice(0, 120), atMs: Date.now() },
-      lastError: String(message || accounts[index].lastError || '').slice(0, 300),
+      // model-forbidden 只影响社区打卡（模型权限），不把它写成「需重新登录」的凭据失效样式，
+      // 让打卡结果和提示来引导；但保活不应再用 user_info 200 把它抹成「假健康」。
+      lastError: outcome === 'model-forbidden'
+        ? String(message || '模型访问被拒（200114）').slice(0, 300)
+        : String(message || accounts[index].lastError || '').slice(0, 300),
       ...(outcome === 'rejected' ? { disabled: true } : {}),
     };
     await persist();
@@ -855,11 +871,17 @@ export function createAccountPool({
           throw error;
         }
       }
+      const mfMsg = modelForbiddenMessageOf(account);
       await update(id, {
         lastAliveAt: Math.floor(Date.now() / 1000),
         lastAliveOk: true,
-        lastAliveMessage: steps.join('+'),
-        lastError: '',
+        lastAliveMessage: mfMsg ? '令牌有效（但模型权限被拒）' : steps.join('+'),
+        // 若此前被判定为「模型访问被拒（200114）」，user_info 200 只能证明登录态没过期，不能把模型权限错误抹掉。
+        ...(mfMsg
+          ? {
+            lastError: `模型调用被拒（200114），需重新登录后打卡`,
+          }
+          : { lastError: '' }),
       });
       return { id, ok: true, message: steps.join('+') };
     } catch (error) {
@@ -994,7 +1016,7 @@ export function createAccountPool({
           return { ok: false, skipped: true, reason: 'desktop-account-mismatch' };
         }
       } catch {}
-      const backupPath = path.join(os.homedir(), '.dsh', 'raccoon-desktop-auth-backup.json');
+      const backupPath = desktopBackupPath;
       if (!fs.existsSync(backupPath)) {
         fs.mkdirSync(path.dirname(backupPath), { recursive: true });
         fs.writeFileSync(backupPath, raw, { encoding: 'utf8', mode: 0o600 });

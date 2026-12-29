@@ -289,6 +289,14 @@ export function createRaccoonRoutesHandler(deps) {
         sendJson(res, 200, started);
         return true;
       }
+      // 手机号重新登录：官方授权页支持手机号验证码登录，锁定期望手机号避免误覆盖成别的账号
+      if (method === 'POST' && sub === '/login/sms/authorize') {
+        const body = await readJsonBody(req);
+        const expectedPhone = String(body.phone || '').replace(/\D/g, '');
+        const started = await login.start({ expectedPhone });
+        sendJson(res, 200, { ...started, mode: 'official-phone-login' });
+        return true;
+      }
       if (method === 'GET' && sub === '/login/poll') {
         sendJson(res, 200, login.poll(queryOf(req.url).get('sessionId') ?? ''));
         return true;
@@ -372,7 +380,7 @@ export function createRaccoonRoutesHandler(deps) {
               ]);
               results.push({ id, ok: true, ...daily, daily, calendar });
               continue;
-            } else if (action === 'run-checkin') {
+        } else if (action === 'run-checkin') {
               const community = await runCommunityCheckinForAccount(account, String(body.activityCode || '2026-winter'), {
                 baseUrl: getConfig().baseUrl, getConfig, logger,
               });
@@ -577,10 +585,12 @@ export function createRaccoonRoutesHandler(deps) {
               const code = error?.code ?? 'UNKNOWN';
               const outcome = code === UPSTREAM_CODE.RATE_LIMIT ? 'rate-limited'
                 : code === UPSTREAM_CODE.QUOTA ? 'out-of-credit'
+                  : code === UPSTREAM_CODE.MODEL_FORBIDDEN ? 'model-forbidden'
                   : code === UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED || code === UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID ? 'rejected' : 'failed';
               const probe = { outcome, message: redact(error?.message ?? String(error)), atMs: Date.now(), latencyMs: Date.now() - started };
               await pool.update(id, {
                 lastProbe: probe,
+                ...(outcome === 'model-forbidden' ? { lastError: '模型调用被拒（200114），需重新登录后打卡' } : {}),
                 ...(outcome === 'rate-limited' ? { coolUntil: Date.now() + 5 * 60_000 } : {}),
                 ...(outcome === 'rejected' ? { disabled: true } : {}),
               });

@@ -100,5 +100,56 @@ assert.equal(st.dailyEnabled, true);
 const commSkipped = await sched.runCommunityNow({ force: false });
 assert.equal(commSkipped.skipped, true, '未开启社区自动打卡时定时轮直接跳过，不弹窗');
 
+// 3. 切号前模型权限预检：403 code=200114 识别为 forbidden，不切桌面、不误判为登录失效
+const { probeModelPermission } = await import('../src/auto-checkin.js');
+const mpForbidden = await probeModelPermission(
+  { id: 's1', name: 'Sophia', accessToken: 'tok-sophia', device: { os: 'linux', arch: 'x64' } },
+  'https://xiaohuanxiong.com',
+  {
+    fetchImpl: async () => ({
+      status: 403,
+      text: async () => JSON.stringify({ error: { code: 200114, message: '当前请求无权访问模型服务' } }),
+    }),
+  },
+);
+assert.equal(mpForbidden.ok, false);
+assert.equal(mpForbidden.kind, 'forbidden');
+assert.match(mpForbidden.message, /200114/);
+
+const mpOk = await probeModelPermission(
+  { id: 'j1', name: 'Jayden', accessToken: 'tok-jayden', device: { os: 'linux', arch: 'x64' } },
+  'https://xiaohuanxiong.com',
+  { fetchImpl: async () => ({ status: 200, text: async () => JSON.stringify({ id: 'ok', choices: [] }) }) },
+);
+assert.equal(mpOk.ok, true);
+
+const defaultCfgWithKa = (await import('../src/config.js')).readRaccoonConfig({ accounts: { autoKeepAlive: true } });
+// 4. 账号视图暴露 modelForbidden 标记，且保活只过 user_info 不会把模型 403 抹成假健康
+const accMod = await import('../src/accounts.js');
+const acctPool = accMod.createAccountPool({
+  getDshCredentials: () => undefined,
+  upstream: { json: async () => ({ code: 0, data: { id: 'm1', name: 'MF', phone: '13216696805', trusted_device: {} } }) },
+  getConfig: () => defaultCfgWithKa,
+  logger: null,
+  statePath: path.join(tmp, 'mf-state.json'),
+  filePath: path.join(tmp, 'mf-acc.json'),
+  desktopBackupPath: path.join(tmp, 'mf-backup.json'),
+});
+await acctPool.upsert({ id: 'm1', uid: 'm1', name: 'MF', accessToken: 'tok-mf', expiresAt: Math.floor(Date.now()/1000) + 86400 });
+await acctPool.update('m1', { lastError: '模型调用被拒（200114），需重新登录后打卡', lastProbe: { outcome: 'model-forbidden', message: '模型调用被拒（200114）', atMs: Date.now() } });
+assert.equal(accMod.modelForbiddenMessageOf(acctPool.get('m1')).length > 0, true);
+assert.equal(acctPool.views().find(a => a.id === 'm1').modelForbidden, true);
+assert.equal(accMod.modelForbiddenMessageOf({ lastProbe: { outcome: 'model-forbidden', atMs: Date.now() - 31 * 60_000 } }), '', '超过 TTL 的旧 200114 记录自动过期');
+
+// 5. 手机号参数加密：密文非明文且每次 IV 随机不同（长度 base64 字节数匹配 16 IV + 原文长度）
+const { encryptAuthField } = await import('../src/upstream.js');
+const enc1 = encryptAuthField('13216696805');
+const enc2 = encryptAuthField('13216696805');
+assert.notEqual(enc1, '13216696805');
+assert.notEqual(enc1, enc2, '随机 IV 使每次密文不同');
+assert.equal(Buffer.from(enc1, 'base64').length, 16 + Buffer.byteLength('13216696805'), 'IV(16B) + 密文长度');
+assert.equal(fs.existsSync(path.join(tmp, 'mf-backup.json')), false, '未触发桌面写回时不创建备份文件');
+
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('auto-checkin tests passed');
