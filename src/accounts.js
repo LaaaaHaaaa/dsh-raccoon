@@ -429,7 +429,7 @@ export function createAccountPool({
         orgCode: normalizeOrg(data.office_identity, account.orgCode),
       };
       await update(id, next);
-      if (account.source === 'desktop') writeBackDesktop(next);
+      if (account.source === 'desktop') writeBackDesktop({ ...next, previousAccessToken: account.accessToken });
       logger?.info?.(`dsh-raccoon: 账号 ${account.name || account.id} 令牌已刷新（剩余 ${Math.max(0, expiresAt - Math.floor(Date.now() / 1000))}s）`);
       return next;
     })().finally(() => {
@@ -771,6 +771,20 @@ export function createAccountPool({
       const raw = fs.readFileSync(probe.path, 'utf8');
       const doc = JSON.parse(raw);
       const holder = doc?.data !== null && typeof doc.data === 'object' ? doc.data : doc;
+      // 保护：只有磁盘上的 token 与当前刷新前账号一致（或对应同一 user sub）时才写回，
+      // 绝不在桌面已切到别的账号（如打卡切号中）时把后台刷新覆盖上去。
+      try {
+        const decodeSub = (t) => {
+          try { return String(JSON.parse(Buffer.from(String(t || '').split('.')[1] || '', 'base64url').toString('utf8')).sub || ''); } catch { return ''; }
+        };
+        const diskTok = String(holder.access_token || holder.accessToken || '');
+        const diskSub = decodeSub(diskTok);
+        const nextSub = decodeSub(credential.accessToken);
+        if (diskTok && diskTok !== credential.previousAccessToken && diskSub && nextSub && diskSub !== nextSub) {
+          logger?.debug?.('dsh-raccoon: 桌面当前登录的是另一账号，跳过写回 auth.json');
+          return { ok: false, skipped: true, reason: 'desktop-account-mismatch' };
+        }
+      } catch {}
       const backupPath = path.join(os.homedir(), '.dsh', 'raccoon-desktop-auth-backup.json');
       if (!fs.existsSync(backupPath)) {
         fs.mkdirSync(path.dirname(backupPath), { recursive: true });

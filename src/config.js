@@ -41,10 +41,12 @@ export const CONFIG_DEFAULTS = Object.freeze({
     refreshBeforeExpiryMinutes: 30,
     grantDesktopPoints: true,
     writeBackDesktop: true,
-    autoWinterCheckin: true,
-    autoCheckinIntervalMinutes: 30,
+    // 社区打卡与积分签到分离：社区打卡需真实客户端会话，默认关自动弹窗、保留手动打卡；用户可自行开启定时
+    autoWinterCheckin: false,
+    autoCheckinIntervalMinutes: 360,
     checkinActivityCodes: [],
     autoDailyCheckin: true,
+    autoDailyCheckinIntervalMinutes: 180,
     autoDesktopSwitchCheckin: true,
   },
   generation: {
@@ -194,6 +196,10 @@ export const Config = z.object({
         .boolean()
         .default(CONFIG_DEFAULTS.accounts.autoDailyCheckin)
         .description('每日积分签到自动领取总开关（按账号逐个查询/领取；官方要求滑块验证码的账号会如实标为需官网领取）'),
+      autoDailyCheckinIntervalMinutes: z
+        .number()
+        .default(CONFIG_DEFAULTS.accounts.autoDailyCheckinIntervalMinutes)
+        .description('积分签到自动检查间隔（分钟，默认 180；独立于社区打卡定时器）'),
       autoDesktopSwitchCheckin: z
         .boolean()
         .default(CONFIG_DEFAULTS.accounts.autoDesktopSwitchCheckin)
@@ -422,6 +428,7 @@ export function readRaccoonConfig(raw) {
       writeBackDesktop: cleanBool(accounts.writeBackDesktop, CONFIG_DEFAULTS.accounts.writeBackDesktop),
       autoWinterCheckin: cleanBool(accounts.autoWinterCheckin, CONFIG_DEFAULTS.accounts.autoWinterCheckin),
       autoCheckinIntervalMinutes: cleanNumber(accounts.autoCheckinIntervalMinutes, CONFIG_DEFAULTS.accounts.autoCheckinIntervalMinutes, 5, 1_440),
+      autoDailyCheckinIntervalMinutes: cleanNumber(accounts.autoDailyCheckinIntervalMinutes, CONFIG_DEFAULTS.accounts.autoDailyCheckinIntervalMinutes, 15, 1_440),
       checkinActivityCodes: Array.isArray(accounts.checkinActivityCodes)
         ? accounts.checkinActivityCodes.map((v) => String(v).trim()).filter(Boolean).slice(0, 20)
         : [],

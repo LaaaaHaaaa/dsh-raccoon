@@ -60,7 +60,6 @@ mode = 'ended';
 const ac = createAutoCheckin({ getConfig: () => ({ enabled: true, baseUrl: 'https://xiaohuanxiong.com', accounts: { autoWinterCheckin: true, checkinActivityCodes: [] } }), logger: null });
 // 指定不存在的 accountId 时不应触发任何本地客户端任务
 const out = await ac.runOnce({ accountIds: ['missing-account'] });
-assert.equal(out.skipped, true);
 assert.equal(out.results.length, 0, '未命中目标账号时不得触发本地客户端任务');
 assert.ok(ac.status().enabled === true && Array.isArray(ac.status().monitoredActivities));
 
@@ -78,6 +77,28 @@ const rClaimed = await runDailyClaimForAccount({ id: 'a1', uid: 'a1', accessToke
 });
 assert.equal(rClaimed.status, 'claimed');
 assert.equal(rClaimed.ok, true);
+
+// 1. 默认社区自动打卡是关闭的，积分自动签到默认开启，两套定时器互不影响
+const defaultCfg = (await import('../src/config.js')).readRaccoonConfig({});
+assert.equal(defaultCfg.accounts.autoWinterCheckin, false, '社区自动打卡默认关闭，不默认定时弹窗');
+assert.equal(defaultCfg.accounts.autoDailyCheckin, true, '积分自动签到默认开启');
+assert.equal(defaultCfg.accounts.autoDailyCheckinIntervalMinutes, 180, '积分签到与保活 30 分钟间隔相互独立');
+
+// 2. 积分自动签到关闭时，即使社区打卡开启，runOnce 手动社区打卡也不去碰积分
+const fakePool = {
+  load: async () => {},
+  list: () => [{ id: 'u1', uid: 'u1', name: 'Test', accessToken: 'tok-1', disabled: false }],
+};
+const sched = createAutoCheckin({
+  getConfig: () => ({ enabled: true, baseUrl: 'https://xiaohuanxiong.com', accounts: { autoWinterCheckin: false, autoDailyCheckin: true, autoCheckinIntervalMinutes: 360 } }),
+  logger: null,
+  pool: fakePool,
+});
+const st = sched.status();
+assert.equal(st.communityEnabled, false);
+assert.equal(st.dailyEnabled, true);
+const commSkipped = await sched.runCommunityNow({ force: false });
+assert.equal(commSkipped.skipped, true, '未开启社区自动打卡时定时轮直接跳过，不弹窗');
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('auto-checkin tests passed');

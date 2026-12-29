@@ -56,9 +56,10 @@ const DEFAULTS = {
     keepAliveMinutes: 30,
     refreshBeforeExpiryMinutes: 30,
     grantDesktopPoints: true,
-    autoWinterCheckin: true,
-    autoCheckinIntervalMinutes: 30,
+    autoWinterCheckin: false,
+    autoCheckinIntervalMinutes: 360,
     autoDailyCheckin: true,
+    autoDailyCheckinIntervalMinutes: 180,
     autoDesktopSwitchCheckin: true,
   },
   generation: { contextWindow: 200000, maxOutputTokens: 32768, defaultEffort: '', temperature: null, sendMaxTokens: true },
@@ -1077,13 +1078,13 @@ function CheckinTab({ state, reload, settings, setNotice }) {
 
   useEffect(() => { void loadOverview(); }, [loadOverview]);
 
-  const runCommunity = useCallback(async (accountIds) => {
-    const key = accountIds.length === 1 ? accountIds[0] : '__all';
+  const runCommunity = useCallback(async (accountIds, { includeCommunity = true, includeDaily = false, kind = 'community' } = {}) => {
+    const key = accountIds.length === 1 ? `${accountIds[0]}:${kind}` : `__all:${kind}`;
     setBusyId(key);
     try {
       const out = await api('/checkin/desktop-auto', {
         method: 'POST',
-        body: { accountIds, activityCode, includeDaily: true, force: true },
+        body: { accountIds, activityCode, includeDaily, includeCommunity, force: true },
       });
       const lines = (out.results ?? []).map((r) => {
         const parts = [];
@@ -1094,7 +1095,7 @@ function CheckinTab({ state, reload, settings, setNotice }) {
       setRowResults((prev) => {
         const next = { ...prev };
         for (const r of out.results ?? []) {
-          next[r.id] = r.community ? r.community.message : '';
+          next[r.id] = includeCommunity ? (r.community?.message || '') : (r.daily?.message || '');
         }
         return next;
       });
@@ -1139,32 +1140,62 @@ function CheckinTab({ state, reload, settings, setNotice }) {
           <Row between wrap align="center" gap="0.5rem">
             <Row gap="0.5rem" align="center">
               <Switch
-                checked={accountsCfg.autoWinterCheckin !== false}
-                aria-label="自动签到与打卡"
-                onChange={(next) => { void settings.setField('accounts', { ...accountsCfg, autoWinterCheckin: next }); }}
+                checked={accountsCfg.autoDailyCheckin !== false}
+                aria-label="自动积分签到"
+                onChange={(next) => { void settings.setField('accounts', { ...accountsCfg, autoDailyCheckin: next }); }}
               />
-              <span className="rc-title">自动签到与社区打卡</span>
+              <span className="rc-title">积分每日签到（300 分）</span>
             </Row>
             <Row gap="0.4rem" wrap>
               <Button size="sm" variant="ghost" loading={loading} onClick={() => { void loadOverview(); }}>刷新状态</Button>
               <Button
                 size="sm"
                 variant="primary"
-                loading={busyId === '__all'}
+                loading={busyId === '__all:daily'}
                 disabled={activeCount === 0}
-                onClick={() => { void runCommunity(accounts.filter((a) => !a.disabled).map((a) => a.id)); }}
+                onClick={() => { void runCommunity(accounts.filter((a) => !a.disabled).map((a) => a.id), { includeDaily: true, includeCommunity: false, kind: 'daily' }); }}
               >
-                全部账号立即执行
+                全部领取积分
               </Button>
             </Row>
           </Row>
           <Text size="sm" tone="muted">
-            每个账号单独计算与执行：切到该账号后先在客户端点「领取积分」弹窗（自动拖滑块，少数被拦时手动划一下即可），再跑社区活动案例，结束后自动恢复原桌面账号。
+            只领取每日 300 积分：切到该账号在客户端点「领取积分」弹窗并自动过滑块，不发送任何案例消息、不新建对话草稿，完成后恢复原桌面账号。
+          </Text>
+          <Row gap="0.8rem" wrap>
+            <Tag>积分签到：{claimedDaily}/{activeCount} 已领</Tag>
+            <Text size="xs" tone="muted">{accountsCfg.autoDailyCheckin !== false ? `自动积分签到已开启（间隔 ${overview.auto?.dailyIntervalMinutes || 180} 分钟，仅处理可领账号）` : '积分自动签到已关闭'}</Text>
+          </Row>
+        </Stack>
+      </div>
+
+      <div className="rc-card">
+        <Stack gap="0.6rem">
+          <Row between wrap align="center" gap="0.5rem">
+            <Row gap="0.5rem" align="center">
+              <Switch
+                checked={accountsCfg.autoWinterCheckin === true}
+                aria-label="自动社区打卡"
+                onChange={(next) => { void settings.setField('accounts', { ...accountsCfg, autoWinterCheckin: next }); }}
+              />
+              <span className="rc-title">社区活动打卡（冬日打卡）</span>
+            </Row>
+            <Button
+              size="sm"
+              variant="subtle"
+              loading={busyId === '__all:community'}
+              disabled={activeCount === 0}
+              onClick={() => { void runCommunity(accounts.filter((a) => !a.disabled).map((a) => a.id), { includeDaily: false, includeCommunity: true, kind: 'community' }); }}
+            >
+              全部执行社区打卡
+            </Button>
+          </Row>
+          <Text size="sm" tone="muted">
+            独立于积分签到：服务端要求桌面客户端真实跑完案例会话才算数，所以会自动切换桌面账号、在客户端唤起案例草稿并发送，完成后恢复原账号。默认不开启定时自动跑，避免频繁弹窗；开启后按设定间隔只处理未打卡的账号。
           </Text>
           <Row gap="0.8rem" wrap>
             <Tag tone="brand">社区打卡：{doneCommunity}/{activeCount} 已完成</Tag>
-            <Tag>积分签到：{claimedDaily}/{activeCount} 已领</Tag>
-            {overview.auto?.intervalMinutes ? <Text size="xs" tone="muted">后台每 {overview.auto.intervalMinutes} 分钟自动检查未完成的账号</Text> : null}
+            <Text size="xs" tone="muted">{accountsCfg.autoWinterCheckin === true ? `社区自动打卡已开启（每 ${overview.auto?.intervalMinutes || 360} 分钟检查未打卡账号）` : '社区自动打卡已关闭（不会定时弹窗发消息，可手动点击右侧打卡）'}</Text>
           </Row>
         </Stack>
       </div>
@@ -1182,7 +1213,7 @@ function CheckinTab({ state, reload, settings, setNotice }) {
             const ov = ovById[account.id];
             const cal = ov?.calendar;
             const daily = ov?.daily;
-            const isRowBusy = busyId === account.id || busyId === `${account.id}:captcha`;
+            const isRowBusy = busyId.startsWith(`${account.id}:`);
             return (
               <div key={account.id} className="rc-checkin-row">
                 <div className="rc-cell">
@@ -1217,8 +1248,8 @@ function CheckinTab({ state, reload, settings, setNotice }) {
                     size="sm"
                     variant={cal?.done ? 'ghost' : 'subtle'}
                     disabled={account.disabled || needsRelogin(account) || cal?.done}
-                    loading={busyId === account.id}
-                    onClick={() => { void runCommunity([account.id]); }}
+                    loading={busyId === `${account.id}:community`}
+                    onClick={() => { void runCommunity([account.id], { includeDaily: false, includeCommunity: true, kind: 'community' }); }}
                   >
                     {cal?.done ? '已打卡' : '打卡'}
                   </Button>
@@ -1641,7 +1672,7 @@ function AdvancedTab({ settings }) {
           )}
         />
         <NumberRow title="令牌到期前刷新（分钟）" description="仅对带 refresh_token（可持久保活）的账号生效；仅 30 天 IAM/扫码令牌到期仍需重新登录" value={accounts.refreshBeforeExpiryMinutes} min={0} max={10080} onCommit={(refreshBeforeExpiryMinutes) => { void settings.setField('accounts', { ...accounts, refreshBeforeExpiryMinutes }); }} />
-        <NumberRow title="保活间隔（分钟）" description="刷令牌 + 设备心跳；0 = 关闭周期任务" value={accounts.keepAliveMinutes} min={0} max={1440} onCommit={(keepAliveMinutes) => { void settings.setField('accounts', { ...accounts, keepAliveMinutes }); }} />
+        <NumberRow title="保活间隔（分钟）" description="纯接口刷令牌 + 设备心跳 + 验活，绝不打开客户端或发消息；0 = 关闭周期任务" value={accounts.keepAliveMinutes} min={0} max={1440} onCommit={(keepAliveMinutes) => { void settings.setField('accounts', { ...accounts, keepAliveMinutes }); }} />
         <SettingsRow title="登录后自动领桌面端积分" sub description="官方幂等接口，首次登录通常 +3000。" control={<Switch checked={accounts.grantDesktopPoints !== false} onChange={(grantDesktopPoints) => { void settings.setField('accounts', { ...accounts, grantDesktopPoints }); }} />} />
         <NumberRow title="登录回调端口" description="本机回环端口；被占用时自动换随机端口" value={login.callbackPort} min={0} max={65535} onCommit={(callbackPort) => { void settings.setField('login', { ...login, callbackPort }); }} />
       </SettingsGroup>

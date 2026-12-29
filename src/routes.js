@@ -448,6 +448,7 @@ export function createRaccoonRoutesHandler(deps) {
           accountIds: Array.isArray(body.accountIds) ? body.accountIds.map(String) : null,
           activityCode: typeof body.activityCode === 'string' && body.activityCode ? body.activityCode : '2026-winter',
           includeDaily: body.includeDaily !== false,
+          includeCommunity: body.includeCommunity !== false,
         }));
         return true;
       }
