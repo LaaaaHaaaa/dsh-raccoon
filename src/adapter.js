@@ -143,7 +143,9 @@ export class RaccoonAdapter extends LlmAdapter {
       systemText: collectSystemText(options),
     });
 
-    const attempts = Math.max(1, cfg.retry.maxAttempts + 1);
+    // 换号场景下尝试次数至少要够把池里可用账号轮完一遍（上限 20），不能只按单号 maxAttempts 截断
+    const poolSize = (this.pool.list?.() || []).filter((a) => !a.disabled).length || 1;
+    const attempts = Math.min(20, Math.max(1, cfg.retry.maxAttempts + 1, poolSize + 1));
     const triedAccounts = [];
     let lastError = null;
     let refreshedOnce = false;
@@ -163,6 +165,8 @@ export class RaccoonAdapter extends LlmAdapter {
       try {
         account = await this.pool.acquire({ exclude: triedAccounts });
       } catch (error) {
+        // 如果已经因为换号排除了部分账号导致无号可挑，抛出最后一次真实失败原因（如积分不足/权限被拒），而不是误报「未登录」
+        if (lastError) throw toLlmError(lastError, 'TRANSPORT');
         throw toLlmError(error, 'ACCOUNT_SIGN_IN_REQUIRED');
       }
 
@@ -263,6 +267,18 @@ export class RaccoonAdapter extends LlmAdapter {
           }
         }
         const retriable = error instanceof UpstreamError ? error.retriable : true;
+        // 换号重试与「同号重试」分离：
+        // 已把坏号放进 triedAccounts 且池里还有别的可换账号时，即便 retriable=false（如积分不足 1000007）
+        // 也必须进入下一轮循环换号，绝不能直接 throw。
+        const canSwitchToAnother = triedAccounts.includes(account.id)
+          && !emitted
+          && attempt < attempts
+          && this.pool.select?.({ exclude: triedAccounts }) !== undefined;
+        if (canSwitchToAnother) {
+          lastError = error;
+          await delay(Math.min(600, 150 * attempt), options.signal);
+          continue;
+        }
         if (emitted || !retriable || attempt >= attempts) {
           if (emitted) {
             yield* projector.finalize({ failure: { code, message: error?.message ?? String(error) } });

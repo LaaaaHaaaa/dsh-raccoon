@@ -115,6 +115,13 @@ await t('403 200114 模型权限被拒归类 MODEL_FORBIDDEN，不冒充登录�
   assert.match(c.message, /小浣熊/);
 });
 
+await t('400 嵌套 error.code=1000007 积分不足归类 QUOTA 而非 INVALID_REQUEST', async () => {
+  const { classifyFailure } = await import('../src/http.js');
+  const c = classifyFailure(400, { error: { code: 1000007, message: '积分余额不足，请充值后重试', param: null, type: 'invalid_request_error' } });
+  assert.equal(c.code, UPSTREAM_CODE.QUOTA);
+  assert.match(c.message, /积分余额不足/);
+});
+
 await t('429 带 Retry-After、402 → QUOTA、503 → SERVER', async () => {
   const rate = await upstream.json('/rate').catch((e) => e);
   assert.equal(rate.retryAfterMs, 3000);

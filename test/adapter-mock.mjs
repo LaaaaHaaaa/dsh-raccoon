@@ -287,6 +287,22 @@ await t('账号被限流 / 鉴权失败时换下一个账号', async () => {
   assert.equal(out.find((c) => c.type === 'block-end').block.text, '换到第二个号');
 });
 
+await t('账号积分不足（400 code=1000007, retriable=false）自动换到有积分账号', async () => {
+  const accounts = [makeAccount({ id: 'poor', accessToken: 't-poor' }), makeAccount({ id: 'rich', accessToken: 't-rich', uid: 'rich' })];
+  const poor = new UpstreamError('积分余额不足，请充值后重试', { code: 'QUOTA', status: 400, bizCode: 1000007, retriable: false });
+  const { adapter, upstream } = build({
+    config: { retry: { maxAttempts: 1, baseMs: 1 } },
+    accounts,
+    streamHandler: (_path, _options, call) => {
+      if (call === 1) return poor;
+      return sseResponse([{ choices: [{ delta: { content: '切到Mia成功' } }] }, 'data: [DONE]\n\n']);
+    },
+  });
+  const out = await collect(adapter.stream({ provider: 'raccoon', model: 'glm-5', messages: [] }));
+  assert.equal(upstream.calls.stream[1].headers.authorization, 'Bearer t-rich');
+  assert.equal(out.find((c) => c.type === 'block-end').block.text, '切到Mia成功');
+});
+
 await t('带附件的视觉请求读图并发 data URL', async () => {
   const bytes = new Uint8Array([137, 80, 78, 71]);
   const attachments = { async readImageRequest() { return { data: bytes, mediaType: 'image/png', width: 2, height: 2 }; } };

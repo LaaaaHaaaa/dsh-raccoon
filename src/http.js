@@ -30,6 +30,7 @@ const BIZ_CODES = Object.freeze({
   200003: { code: UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID, message: '令牌无效或已过期，请重新登录' },
   200109: { code: UPSTREAM_CODE.RATE_LIMIT, message: '请求过于频繁，稍后再试', retriable: true },
   200114: { code: UPSTREAM_CODE.MODEL_FORBIDDEN, message: '小浣熊拒绝当前账号访问该模型', retriable: false },
+  1000007: { code: UPSTREAM_CODE.QUOTA, message: '当前账号积分余额不足', retriable: false },
   200035: { code: UPSTREAM_CODE.INVALID_REQUEST, message: '授权码已失效或已被使用，请重新发起登录' },
 });
 
@@ -68,13 +69,20 @@ function parseRetryAfter(value) {
  * 上游 200 也会带业务错误包（例如 200109 限流），所以业务码优先于状态码。
  */
 export function classifyFailure(status, payload, retryAfterMs) {
-  const bizCode = payload?.code ?? payload?.biz_code;
+  // 上游错误包有两种形态：顶层 {code} 或嵌套 {error: {code: 1000007, message: '积分余额不足...'}}
+  const bizCode = payload?.code ?? payload?.error?.code ?? payload?.biz_code;
   const numeric = Number(bizCode);
   const mapped = Number.isFinite(numeric) ? BIZ_CODES[numeric] : undefined;
   const message = String(payload?.message || payload?.error?.message || payload?.msg || `上游返回 HTTP ${status}`);
   const detail = String(payload?.details || payload?.error?.details || '');
   if (mapped !== undefined) {
-    return { code: mapped.code, message: `${mapped.message}${detail ? `（${detail}）` : ''}`, retriable: mapped.retriable === true, bizCode: numeric };
+    // 如果上游文案比内置通用文案更具体（例如 1000007 的「积分余额不足，请充值后重试」），保留原文
+    const text = mapped.code === UPSTREAM_CODE.QUOTA ? message : mapped.message;
+    return { code: mapped.code, message: `${text}${detail ? `（${detail}）` : ''}`, retriable: mapped.retriable === true, bizCode: numeric };
+  }
+  // 兜底文案识别：HTTP 400 但文案明确是积分/余额不足（上游用 400 而非 402 返回）
+  if (numeric === 1000007 || /积分余额不足|积分不足|余额不足|请充值后重试|insufficient.*(?:points|credit|balance)/i.test(`${message} ${detail}`)) {
+    return { code: UPSTREAM_CODE.QUOTA, message: `${message}${detail ? `（${detail}）` : ''}`, retriable: false, bizCode: numeric || 1000007 };
   }
   if (/unsupported_content|仅支持文本/u.test(`${message} ${detail}`)) {
     return { code: UPSTREAM_CODE.UNSUPPORTED_CONTENT, message: `${message}${detail ? `（${detail}）` : ''}`, retriable: false, bizCode: numeric || undefined };
