@@ -15,8 +15,6 @@ export const ENDPOINTS = Object.freeze({
   authorize: '/authorize',
   loginWithCode: '/api/web/auth/v1/login_with_authorization_code',
   loginWithQrCode: '/api/web/auth/v1/login_with_qrcode_code',
-  sendSms: '/api/web/auth/v1/send_sms',
-  loginWithSms: '/api/web/auth/v1/login_with_sms',
   refresh: '/api/web/auth/v1/refresh',
   userInfo: '/api/web/auth/v1/user_info',
   bindDevice: '/api/web/auth/v1/devices_current_bind',
@@ -43,22 +41,6 @@ export const ENDPOINTS = Object.freeze({
   localTurns: '/api/web/office/v3/activity_cases/local_turns',
   balance: '/api/web/points/v1/balance',
   chatCompletions: '/api/web/llm/v2/chat/completions',
-});
-
-/** 官方短信登录的 AES-128-CFB 参数加密（对齐官方前端：key='senseraccoon2023'，随机 16 字节 IV，输出 base64(iv + 密文)）。 */
-export function encryptAuthField(value, secret = 'senseraccoon2023') {
-  const key = Buffer.from(secret, 'utf8');
-  const iv = crypto.randomBytes(16);
-  const cipher = crypto.createCipheriv('aes-128-cfb', key, iv);
-  cipher.setAutoPadding(false);
-  const encrypted = Buffer.concat([cipher.update(String(value), 'utf8'), cipher.final()]);
-  return Buffer.concat([iv, encrypted]).toString('base64');
-}
-
-/** 官方短信登录阿里云滑块参数（对齐官方登录页常量模块 43091）。 */
-export const SMS_CAPTCHA = Object.freeze({
-  sceneId: '1pkmy0x3',
-  prefix: 'hk1r5l',
 });
 
 export const CLIENT = Object.freeze({

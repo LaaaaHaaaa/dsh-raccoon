@@ -141,13 +141,7 @@ assert.equal(accMod.modelForbiddenMessageOf(acctPool.get('m1')).length > 0, true
 assert.equal(acctPool.views().find(a => a.id === 'm1').modelForbidden, true);
 assert.equal(accMod.modelForbiddenMessageOf({ lastProbe: { outcome: 'model-forbidden', atMs: Date.now() - 31 * 60_000 } }), '', '超过 TTL 的旧 200114 记录自动过期');
 
-// 5. 手机号参数加密：密文非明文且每次 IV 随机不同（长度 base64 字节数匹配 16 IV + 原文长度）
-const { encryptAuthField } = await import('../src/upstream.js');
-const enc1 = encryptAuthField('13216696805');
-const enc2 = encryptAuthField('13216696805');
-assert.notEqual(enc1, '13216696805');
-assert.notEqual(enc1, enc2, '随机 IV 使每次密文不同');
-assert.equal(Buffer.from(enc1, 'base64').length, 16 + Buffer.byteLength('13216696805'), 'IV(16B) + 密文长度');
+// 5. 未触发桌面写回时不产生备份文件
 assert.equal(fs.existsSync(path.join(tmp, 'mf-backup.json')), false, '未触发桌面写回时不创建备份文件');
 
 

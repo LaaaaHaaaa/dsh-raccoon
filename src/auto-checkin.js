@@ -369,8 +369,15 @@ async function ensureRendererUsesToken(expectedToken, port, logger) {
           const auth = await window.desktopClient.getWebAuth();
           if (!auth?.accessToken || auth.accessToken !== ${JSON.stringify(expectedToken)}) return { match: false };
           if (document.readyState !== 'complete' && document.readyState !== 'interactive') return { match: false, loading: true };
-          const r = await fetch('/api/web/office/v3/setting_info', { headers: { Authorization: 'Bearer ' + auth.accessToken } }).then(x => x.status).catch(() => 0);
-          return { match: r === 200, status: r };
+          // 通过官方 IPC 读用户信息，确保主进程 userInfo 缓存与渲染层上下文都已切到新账号（避免旧号草稿串号）
+          const ui = await window.desktopClient.getUserInfo().catch(() => null);
+          const uiId = ui ? String(ui.id || ui.uid || ui.user_id || ui.userId || '') : '';
+          if (uiId && String(auth.accountId || '') && uiId !== String(auth.accountId)) {
+            // 缓存还没刷新，主动触发一次官方刷新
+            await window.desktopClient.refreshAccount().catch(() => null);
+            return { match: false, uiId, expect: auth.accountId };
+          }
+          return { match: true };
         } catch (e) {
           return { match: false, err: String(e?.message || e) };
         }

@@ -289,14 +289,6 @@ export function createRaccoonRoutesHandler(deps) {
         sendJson(res, 200, started);
         return true;
       }
-      // 手机号重新登录：官方授权页支持手机号验证码登录，锁定期望手机号避免误覆盖成别的账号
-      if (method === 'POST' && sub === '/login/sms/authorize') {
-        const body = await readJsonBody(req);
-        const expectedPhone = String(body.phone || '').replace(/\D/g, '');
-        const started = await login.start({ expectedPhone });
-        sendJson(res, 200, { ...started, mode: 'official-phone-login' });
-        return true;
-      }
       if (method === 'GET' && sub === '/login/poll') {
         sendJson(res, 200, login.poll(queryOf(req.url).get('sessionId') ?? ''));
         return true;

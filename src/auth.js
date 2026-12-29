@@ -16,10 +16,8 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import {
   ENDPOINTS,
-  SMS_CAPTCHA,
   buildAuthorizeUrl,
   desktopHeaders,
-  encryptAuthField,
   normalizeDeviceProfile,
   parseUserInfo,
   qrContentOf,
@@ -98,7 +96,7 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
   }
 
   /** 发起登录：返回面板要展示的授权地址与会话 id。 */
-  async function start({ expectedPhone = '' } = {}) {
+  async function start() {
     gc();
     const cfg = getConfig();
     const sessionId = crypto.randomUUID();
@@ -118,7 +116,6 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
       message: '',
       account: null,
       server,
-      expectedPhone: String(expectedPhone || '').replace(/\D/g, ''),
     };
     sessions.set(sessionId, session);
 
@@ -189,9 +186,6 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
       const info = parseUserInfo(infoPayload?.data);
       if (info.uid === '') {
         throw new UpstreamError('用户信息缺少账号 id', { code: UPSTREAM_CODE.INVALID_RESPONSE });
-      }
-      if (session.expectedPhone && info.phone !== session.expectedPhone) {
-        throw new UpstreamError(`本次登录回来的是手机号 ${info.phone || '未知'}，不是期望的 ${session.expectedPhone}（可能授权页直接用了浏览器里已登录的账号）。请在授权页先切换账号/退出当前登录，再用 ${session.expectedPhone} 的手机验证码登录。`, { code: UPSTREAM_CODE.INVALID_REQUEST });
       }
       // 同一账号重登时保留原有稳定 deviceId，避免每次随机换设备 ID 导致设备画像漂移
       const existingForCode = (pool.list?.() || []).find((a) => a.id === info.uid || a.uid === info.uid);
@@ -429,72 +423,8 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
     return pool.views().find((view) => view.id === account.id) ?? null;
   }
 
-  /**
-   * 发送手机登录短信验证码。阿里云滑块通过本机弹出的官方域名窗口完成，
-   * 由登录管理器通过环境变量或注入回调拿到 captchaParam 后调用。
-   */
-  async function sendSmsCode({ phone, nationCode = '86', captchaParam = '', userAgent = '' } = {}) {
-    const cleanPhone = String(phone || '').replace(/\D/g, '');
-    if (!/^1[3-9]\d{9}$/.test(cleanPhone) && String(nationCode) === '86') {
-      throw new UpstreamError('请输入正确的 11 位大陆手机号', { code: UPSTREAM_CODE.INVALID_REQUEST });
-    }
-    if (!cleanPhone) throw new UpstreamError('手机号不能为空', { code: UPSTREAM_CODE.INVALID_REQUEST });
-    const cfg = getConfig();
-    const body = {
-      nation_code: String(nationCode || '86'),
-      phone: encryptAuthField(cleanPhone),
-      captcha_param: String(captchaParam || ''),
-    };
-    const ua = String(userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36');
-    try {
-      const payload = await upstream.json(ENDPOINTS.sendSms, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json',
-          'user-agent': ua,
-          origin: cfg.baseUrl || 'https://xiaohuanxiong.com',
-          referer: `${cfg.baseUrl || 'https://xiaohuanxiong.com'}/login`,
-          'x-raccoon-language': 'zh-CN',
-        },
-        body,
-        timeoutMs: cfg.timeouts.catalogMs,
-      });
-      return { ok: true, data: payload?.data ?? {} };
-    } catch (error) {
-      const raw = String(error?.message || error);
-      throw new UpstreamError(raw, { code: error?.code || UPSTREAM_CODE.UNKNOWN, bizCode: error?.bizCode });
-    }
-  }
-
-  /** 手机号 + 短信验证码登录，成功后走 finishWithToken 入库并覆盖同手机号旧凭据。 */
-  async function loginWithSms({ phone, smsCode, nationCode = '86' } = {}) {
-    const cleanPhone = String(phone || '').replace(/\D/g, '');
-    const cleanCode = String(smsCode || '').trim();
-    if (!cleanPhone) throw new UpstreamError('手机号不能为空', { code: UPSTREAM_CODE.INVALID_REQUEST });
-    if (!/^\d{4,6}$/.test(cleanCode)) throw new UpstreamError('请输入正确的短信验证码', { code: UPSTREAM_CODE.INVALID_REQUEST });
-    const cfg = getConfig();
-    const payload = await upstream.json(ENDPOINTS.loginWithSms, {
-      method: 'POST',
-      headers: { ...desktopHeaders({ json: true }), origin: cfg.baseUrl || 'https://xiaohuanxiong.com' },
-      body: {
-        nation_code: String(nationCode || '86'),
-        phone: encryptAuthField(cleanPhone),
-        sms_code: encryptAuthField(cleanCode),
-      },
-      timeoutMs: cfg.timeouts.catalogMs,
-    });
-    const data = payload?.data && typeof payload.data === 'object' ? payload.data : {};
-    const accessToken = String(data.access_token || '').replace(/^Bearer\s+/i, '').trim();
-    if (!accessToken) throw new UpstreamError('短信登录响应缺少 access_token', { code: UPSTREAM_CODE.INVALID_RESPONSE });
-    const refreshToken = String(data.refresh_token || '').trim();
-    return finishWithToken(accessToken, refreshToken, { source: 'sms', phone: cleanPhone });
-  }
-
-  return { start, poll, submitCode, cancel, sessions, startQr, pollQr, finishWithToken, sendSmsCode, loginWithSms };
+  return { start, poll, submitCode, cancel, sessions, startQr, pollQr, finishWithToken };
 }
-
-export { SMS_CAPTCHA };
 
 function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));

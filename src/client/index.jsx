@@ -223,8 +223,6 @@ function formatPointsExpiry(batch) {
 function needsRelogin(account) {
   if (!account || account.disabled) return false;
   if (account.expiresInSec <= 0) return true;
-  // 模型权限被拒（200114）积分和资料仍正常，但社区打卡必须重登才能跑案例，也给「重新登录」入口
-  if (account.modelForbidden || /模型调用被拒/.test(String(account.lastError || ''))) return true;
   return /重新登录|登录已失效|令牌已过期|token.*invalid|sign.?in/i.test(String(account.lastError || account.lastAliveMessage || ''));
 }
 
@@ -300,15 +298,11 @@ function useGatewayState({ auto = true } = {}) {
 }
 
 /** 统一登录弹窗：浏览器授权（含手动贴 code）/ 微信扫码 / 导入凭据，只有这一个登录入口。 */
-function AddAccountModal({ open, onClose, onDone, initialTab = 'browser', initialPhone = '' }) {
+function AddAccountModal({ open, onClose, onDone, initialTab = 'browser' }) {
   const [mode, setMode] = useState(initialTab);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
-  // 手机号重新登录状态（走官方授权页的手机验证码登录，带期望手机号校验）
-  const [smsPhone, setSmsPhone] = useState('');
-  const [smsStatus, setSmsStatus] = useState('');
-  const [smsSession, setSmsSession] = useState(null);
-  const smsPollRef = useRef(null);
+
 
   // 浏览器授权状态
   const [session, setSession] = useState(null);
@@ -326,7 +320,6 @@ function AddAccountModal({ open, onClose, onDone, initialTab = 'browser', initia
   const stopAll = useCallback(() => {
     if (pollTimer.current !== null) { clearInterval(pollTimer.current); pollTimer.current = null; }
     if (qrTimer.current !== null) { clearInterval(qrTimer.current); qrTimer.current = null; }
-    if (smsPollRef.current !== null) { clearInterval(smsPollRef.current); smsPollRef.current = null; }
   }, []);
 
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -350,9 +343,6 @@ function AddAccountModal({ open, onClose, onDone, initialTab = 'browser', initia
     if (open) {
       setMode(initialTab);
       resetFormState();
-      setSmsPhone(initialPhone || '');
-      setSmsStatus('');
-      setSmsSession(null);
     } else {
       stopAll();
       if (session !== null) {
@@ -360,7 +350,7 @@ function AddAccountModal({ open, onClose, onDone, initialTab = 'browser', initia
       }
     }
     return stopAll;
-  }, [open, initialTab, initialPhone, stopAll, resetFormState]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, initialTab, stopAll, resetFormState]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const closeModal = useCallback(() => {
     stopAll();
@@ -469,50 +459,6 @@ function AddAccountModal({ open, onClose, onDone, initialTab = 'browser', initia
     }
   }, [handleSuccess, stopAll]);
 
-  const startOfficialPhoneLogin = useCallback(async () => {
-    const phone = smsPhone.trim();
-    if (phone.length < 11) {
-      setNotice({ kind: 'warn', text: '请先填写要登录的 11 位手机号' });
-      return;
-    }
-    setBusy(true);
-    setNotice(null);
-    setSmsStatus('正在获取官方授权链接…');
-    try {
-      const out = await api('/login/sms/authorize', { method: 'POST', body: { phone } });
-      setSmsSession(out);
-      setSmsStatus(`请在打开的官方页面中选择「手机号验证码登录」并登录 ${phone}（不要用微信扫码）`);
-      globalThis.open?.(out.authorizeUrl, '_blank', 'noopener');
-      stopAll();
-      smsPollRef.current = setInterval(async () => {
-        try {
-          const poll = await api(`/login/poll?sessionId=${encodeURIComponent(out.sessionId)}`);
-          if (poll.status === 'success') {
-            stopAll();
-            setSmsSession(null);
-            setSmsStatus('');
-            await handleSuccess(poll.account, '重新登录成功');
-            onClose();
-          } else if (['error', 'expired', 'unknown'].includes(poll.status)) {
-            stopAll();
-            setSmsSession(null);
-            setSmsStatus('');
-            setNotice({ kind: 'error', text: `登录未完成：${poll.message || poll.status}` });
-          } else {
-            setSmsStatus(`等待完成手机验证码登录（目标手机号 ${phone}）…`);
-          }
-        } catch (e) {
-          setSmsStatus(`查询登录状态失败：${errText(e)}`);
-        }
-      }, 2000);
-    } catch (e) {
-      setSmsStatus('');
-      setNotice({ kind: 'error', text: `发起手机号登录失败：${errText(e)}` });
-    } finally {
-      setBusy(false);
-    }
-  }, [smsPhone, handleSuccess, onClose, stopAll]);
-
   const submitImport = useCallback(async () => {
     setBusy(true);
     setNotice(null);
@@ -554,7 +500,6 @@ function AddAccountModal({ open, onClose, onDone, initialTab = 'browser', initia
           ariaLabel="添加账号方式"
           value={mode}
           options={[
-            { value: 'sms', label: '手机号登录' },
             { value: 'browser', label: '浏览器授权' },
             { value: 'qr', label: '微信扫码' },
             { value: 'import', label: '导入凭据 JSON' },
@@ -611,37 +556,6 @@ function AddAccountModal({ open, onClose, onDone, initialTab = 'browser', initia
                 </Stack>
               </Row>
             ) : null}
-          </Stack>
-        ) : null}
-
-        {mode === 'sms' ? (
-          <Stack gap="0.7rem">
-            <Text size="sm" tone="muted">通过官方授权页用手机号验证码重新登录，签发给本机绑定的新会话凭证，可解决导入令牌「模型调用被拒（403 code=200114）」导致的社区打卡失败。</Text>
-            <Stack gap="0.4rem">
-              <Text size="xs" tone="muted">目标手机号（登录后校验一致才覆盖原账号）</Text>
-              <TextInput
-                value={smsPhone}
-                placeholder="请输入 11 位手机号"
-                maxLength={11}
-                onChange={(e) => setSmsPhone(String(e.target.value || '').replace(/\D/g, ''))}
-              />
-            </Stack>
-            <Row gap="0.5rem" wrap>
-              <Button size="sm" variant="primary" loading={busy} disabled={smsPhone.trim().length < 11} onClick={() => { void startOfficialPhoneLogin(); }}>
-                {smsSession ? '重新发起手机号登录' : '开始手机号登录'}
-              </Button>
-              {smsSession ? (
-                <>
-                  <Button size="sm" variant="subtle" onClick={() => globalThis.open?.(smsSession.authorizeUrl, '_blank', 'noopener')}>手动打开授权页</Button>
-                  <Button size="sm" variant="ghost" onClick={() => {
-                    void api('/login/cancel', { method: 'POST', body: { sessionId: smsSession.sessionId } }).catch(() => null);
-                    stopAll(); setSmsSession(null); setSmsStatus('已取消本次登录');
-                  }}>取消</Button>
-                </>
-              ) : null}
-            </Row>
-            {smsStatus ? <Notice kind="info" title={smsStatus} /> : null}
-            <Text size="xs" tone="muted">提示：打开官方页面后请选择「手机号验证码登录」，不要点「微信扫码」；如果页面直接显示已登录其他账号，请先退出该账号再输入手机号。</Text>
           </Stack>
         ) : null}
 
@@ -878,7 +792,6 @@ function AccountsTab({
   const poolEnabled = state?.pool?.poolEnabled !== false;
   const [addOpen, setAddOpen] = useState(false);
   const [addTab, setAddTab] = useState('browser');
-  const [addPhone, setAddPhone] = useState('');
   const [detailId, setDetailId] = useState('');
   const [remarkId, setRemarkId] = useState('');
   const [phoneBusyId, setPhoneBusyId] = useState('');
@@ -1017,7 +930,7 @@ function AccountsTab({
             <div className="rc-sub">勾选框同时决定「参与轮换」和「下方批量操作」的账号集合</div>
           </div>
           <Row gap="0.4rem" wrap align="center">
-            <Button size="sm" variant="primary" onClick={() => { setAddPhone(''); setAddTab('browser'); setAddOpen(true); }}>添加账号</Button>
+            <Button size="sm" variant="primary" onClick={() => { setAddTab('browser'); setAddOpen(true); }}>添加账号</Button>
             <Text size="sm" tone="muted">已勾 {selectedIds.length} / {accounts.length}</Text>
             <Button size="sm" variant="ghost" loading={selectAllBusy} onClick={() => { void setAllPool(!allChecked); }}>
               {allChecked ? '全不选' : '全选'}
@@ -1088,7 +1001,7 @@ function AccountsTab({
                   </div>
                   <div className="rc-row-actions">
                     {needsRelogin(account) ? (
-                      <Button size="sm" variant="subtle" onClick={() => { setAddPhone(account.phone || ''); setAddTab('sms'); setAddOpen(true); }}>重新登录</Button>
+                      <Button size="sm" variant="subtle" onClick={() => { setAddTab('browser'); setAddOpen(true); }}>重新登录</Button>
                     ) : null}
                     {!needsRelogin(account) ? (
                       <Button
@@ -1154,7 +1067,6 @@ function AccountsTab({
       <AddAccountModal
         open={addOpen}
         initialTab={addTab}
-        initialPhone={addPhone}
         onClose={() => setAddOpen(false)}
         onDone={async () => {
           await api('/accounts/sync-info', { method: 'POST', body: { onlyMissing: true } }).catch(() => null);

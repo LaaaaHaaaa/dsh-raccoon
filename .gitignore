@@ -6,3 +6,5 @@ client.js.map
 # 热重载临时入口（本地开发用）
 src/live-entry-*.js
 src/.live-entry-*.js
+
+src/.live-host-*.mjs
