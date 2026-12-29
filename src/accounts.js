@@ -27,38 +27,82 @@ import { UPSTREAM_CODE, UpstreamError, redact } from './http.js';
 
 const POOL_KEY = 'dsh-raccoon/pool';
 
-/** 文件回落存储（没有 credentials 服务时用）。 */
-function createFileStore(filePath = path.join(os.homedir(), '.dsh', 'raccoon-accounts.json')) {
-  const read = () => {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      return parsed !== null && typeof parsed === 'object' ? parsed : { accounts: [] };
-    } catch {
-      return { accounts: [] };
-    }
-  };
-  const write = (value) => {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, filePath);
-    try {
-      fs.chmodSync(filePath, 0o600);
-    } catch {
-      /* 某些文件系统不支持 */
-    }
-  };
-  return { read, write, filePath };
+/** 积分新鲜度窗口：只有 10 分钟内的读数参与「积分高者优先」；普通选号只读缓存不发请求。 */
+const QUOTA_FRESH_MS = 10 * 60_000;
+/** 除冷却（coolUntil）外，探测结果里会短期阻塞选号的类型：限流由 coolUntil 精确控制恢复时间。 */
+const PROBE_BLOCKING_OUTCOMES = new Set(['rejected', 'failed', 'out-of-credit']);
+/** 临期积分窗口：3 天内到期的积分优先花。 */
+const EXPIRING_SOON_MS = 3 * 24 * 3600_000;
+/** 每次抓取积分批次账单的最大页数（防止账单异常时死循环）。 */
+const GRANT_BILLS_MAX_PAGES = 5;
+
+function parseTimeMs(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'number' && Number.isFinite(value)) return value < 1e11 ? value * 1000 : value;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/** 没有显式 expire_at 时，从「有效期 N 天/个月/年」字幕推算。 */
+function inferExpiryMs(item) {
+  const explicit = parseTimeMs(item.expire_at ?? item.expireAt ?? item.expired_at ?? item.expires_at);
+  if (explicit !== undefined && explicit > 0) return explicit;
+  const subtitle = String(item.subtitle ?? '');
+  const match = /有效期\s*(\d+)\s*(天|日|个月|月|年)/.exec(subtitle);
+  if (!match) return undefined;
+  const base = parseTimeMs(item.created_at ?? item.createdAt) ?? Date.now();
+  const n = Number(match[1]);
+  const unitMs = match[2] === '年' ? 365 * 86_400_000 : (match[2] === '个月' || match[2] === '月') ? 30 * 86_400_000 : 86_400_000;
+  return base + n * unitMs;
+}
+
+/**
+ * 从积分收入账单里推算「还剩余多少积分会在什么时候到期」。
+ * 按到期时间从晚到早用总余额抵扣（剩余余额一定优先花在晚到期的积分上，临期的先消耗），
+ * 这样无需精确账本也能得到保守准确的「临期剩余积分」。
+ */
+export function computeExpiringBatches(items, balance, now = Date.now()) {
+  const grants = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    const points = Number(item.points);
+    if (!Number.isFinite(points) || points <= 0) continue;
+    const expiresAt = inferExpiryMs(item);
+    if (expiresAt === undefined || expiresAt <= now) continue;
+    grants.push({ name: item.event_name || item.biz_type || '积分', expiresAt, total: points });
+  }
+  // 到期时间从晚到早排列，先用较晚的额度去抵扣当前余额
+  grants.sort((a, b) => b.expiresAt - a.expiresAt);
+  let remaining = Math.max(0, Number.isFinite(Number(balance)) ? Number(balance) : 0);
+  const alive = [];
+  for (const grant of grants) {
+    if (remaining <= 0) break;
+    const left = Math.min(grant.total, remaining);
+    remaining -= left;
+    alive.push({ ...grant, total: left });
+  }
+  return alive.sort((a, b) => a.expiresAt - b.expiresAt);
 }
 
 /** 账号记录 → 面板安全视图（绝不带令牌）。 */
 export function toAccountView(account) {
-  const expiresInSec = account.expiresAt ? Math.max(0, account.expiresAt - Math.floor(Date.now() / 1000)) : 0;
-  const usable = account.disabled !== true && expiresInSec > 0 && !account.coolUntil;
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const expiresInSec = account.expiresAt ? Math.max(0, account.expiresAt - nowSec) : 0;
+  const cooling = Number(account.coolUntil ?? 0) > nowMs;
+  const probeFresh = account.lastProbe?.outcome && nowMs - Number(account.lastProbe?.atMs ?? 0) < 30 * 60_000;
+  const probeBad = probeFresh && PROBE_BLOCKING_OUTCOMES.has(account.lastProbe.outcome);
+  const usable = account.disabled !== true && expiresInSec > 0 && !cooling && !probeBad;
   const reason = account.disabled ? '已停用'
     : expiresInSec <= 0 ? '令牌已过期，需重新登录'
-      : account.coolUntil ? '冷却中'
-        : account.lastError ? account.lastError : '';
+      : cooling ? '冷却中'
+        : probeBad ? (account.lastProbe.message || '探测异常')
+          : account.lastError ? account.lastError : '';
+
+  const quotaFresh = Boolean(account.quota) && (account.quota.fetchedAtMs
+    ? nowMs - account.quota.fetchedAtMs < QUOTA_FRESH_MS
+    : Boolean(account.quota.fetchedAt) && nowMs - account.quota.fetchedAt * 1000 < QUOTA_FRESH_MS);
+  const packages = account.quota?.packages ?? [];
+
   return {
     id: account.id,
     name: account.name || account.uid || account.id,
@@ -86,8 +130,8 @@ export function toAccountView(account) {
     grantedDesktop: account.grantedDesktop === true,
     lastUsedReason: account.lastUsedReason || '',
     lastProbe: account.lastProbe ?? null,
-    coolUntil: account.coolUntil ?? 0,
-    coolInSec: account.coolUntil ? Math.max(0, Math.round((account.coolUntil - Date.now()) / 1000)) : 0,
+    coolUntil: cooling ? account.coolUntil : 0,
+    coolInSec: cooling ? Math.max(0, Math.round((account.coolUntil - nowMs) / 1000)) : 0,
     lastAliveAt: account.lastAliveAt ?? 0,
     lastAliveOk: account.lastAliveOk === true,
     lastAliveMessage: account.lastAliveMessage || '',
@@ -98,8 +142,50 @@ export function toAccountView(account) {
       hostname: account.device?.hostname ?? '',
       trusted: (account.device?.trustedDeviceId ?? '') !== '',
     },
-    quota: account.quota ?? null,
+    quotaFresh,
+    expiringPoints: expiringSummaryOf(account.quota, nowMs),
+    quota: account.quota ? { ...account.quota, packages } : null,
   };
+}
+
+function expiringBatchesOf(quota, nowMs) {
+  if (!quota || !Array.isArray(quota.expiringBatches)) return [];
+  return quota.expiringBatches.filter((batch) => Number.isFinite(batch?.expiresAt) && batch.expiresAt > nowMs && Number(batch.total) > 0);
+}
+
+/** 汇总 3 天窗口内的临期积分（供排序与面板展示共用）。 */
+function expiringSummaryOf(quota, nowMs = Date.now()) {
+  const horizon = nowMs + EXPIRING_SOON_MS;
+  const batches = expiringBatchesOf(quota, nowMs).filter((batch) => batch.expiresAt <= horizon);
+  if (batches.length === 0) return null;
+  return {
+    points: batches.reduce((sum, batch) => sum + Number(batch.total || 0), 0),
+    nearestExpiryMs: Math.min(...batches.map((batch) => batch.expiresAt)),
+  };
+}
+
+/** 文件回落存储（没有 credentials 服务时用）。 */
+function createFileStore(filePath = path.join(os.homedir(), '.dsh', 'raccoon-accounts.json')) {
+  const read = () => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      return parsed !== null && typeof parsed === 'object' ? parsed : { accounts: [] };
+    } catch {
+      return { accounts: [] };
+    }
+  };
+  const write = (value) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      /* 某些文件系统不支持 */
+    }
+  };
+  return { read, write, filePath };
 }
 
 /**
@@ -259,17 +345,29 @@ export function createAccountPool({
     return accounts[index];
   }
 
-  /** 账号是否此刻能发请求（令牌未过期、未停用、不在冷却）。 */
+  /** 账号是否此刻能发请求（令牌未过期、未停用、限流冷却已结束、近期探测未失败）。 */
   function usableOf(account) {
+    const nowMs = Date.now();
     const expiresInSec = account.expiresAt ? account.expiresAt - Math.floor(Date.now() / 1000) : 0;
-    return account.disabled !== true && expiresInSec > 0 && !account.coolUntil;
+    if (account.disabled === true || expiresInSec <= 0) return false;
+    if (Number(account.coolUntil ?? 0) > nowMs) return false;
+    // 近期探测判为凭据被拒 / 连通性失败 / 额度耗尽的，30 分钟内不参与选择（限流由 coolUntil 控制）
+    if (PROBE_BLOCKING_OUTCOMES.has(account.lastProbe?.outcome) && nowMs - Number(account.lastProbe.atMs ?? 0) < 30 * 60_000) {
+      return false;
+    }
+    return true;
   }
 
   /**
    * 选一个可用账号。
    *
-   * 排序（依次比较）：可用 → 30 天内到期的额度先花 → 积分高 → 凭据新 → 优先级。
-   * 池开关关着时永远用「当前选用」；开了就只在勾选了 inPool 的账号里挑。
+   * 规则（池开启时）：
+   *   1. 可用优先（限流未恢复 / 凭据被拒 / 连通性失败的排最后且不参与选择）；
+   *   2. 3 天内到期的临期积分先花：先到期的先排，同一到期时间临期积分多的优先；
+   *   3. 无临期积分的账号里积分高者优先（仅 10 分钟内的新鲜读数参与；普通选号只读缓存，绝不发起请求）；
+   *   4. 凭据更晚过期的优先。
+   * `autoSelect` 为显式手选模式（least-used / round-robin）时在可用集内按对应策略取号；
+   * 默认/其它情况直接用上面的规则第一名。
    */
   function select({ exclude = [] } = {}) {
     const cfg = getConfig();
@@ -277,7 +375,7 @@ export function createAccountPool({
     if (alive.length === 0) return undefined;
     if (!state.poolEnabled) {
       const chosen = alive.find((account) => account.id === state.selectedId);
-      return chosen ?? alive[0];
+      return chosen ?? rankCandidates(alive)[0];
     }
     const candidates = alive.filter((account) => account.inPool !== false);
     const poolList = candidates.length > 0 ? candidates : alive;
@@ -293,12 +391,13 @@ export function createAccountPool({
     return ranked[0];
   }
 
-  /** 最近到期的一份额度时间（毫秒），没有则 undefined。 */
-  function nearestExpiryMs(account) {
-    const ends = (account.quota?.packages ?? [])
-      .map((item) => (item.expiresAt ? Date.parse(item.expiresAt) : NaN))
-      .filter((value) => Number.isFinite(value));
-    return ends.length === 0 ? undefined : Math.min(...ends);
+  /** 新鲜（10 分钟内）的总积分读数；过期或没有读数返回 undefined。 */
+  function freshBalance(account, nowMs = Date.now()) {
+    const quota = account.quota;
+    if (!quota || typeof quota.balance !== 'number' || !Number.isFinite(quota.balance)) return undefined;
+    const fetchedMs = Number.isFinite(quota.fetchedAtMs) ? quota.fetchedAtMs : Number(quota.fetchedAt ?? 0) * 1000;
+    if (!fetchedMs || nowMs - fetchedMs >= QUOTA_FRESH_MS || nowMs - fetchedMs < -60_000) return undefined;
+    return quota.balance;
   }
 
   async function markUsed(id, reason = '') {
@@ -318,7 +417,42 @@ export function createAccountPool({
     const index = accounts.findIndex((account) => account.id === id);
     if (index === -1) return;
     const until = Date.now() + Math.max(1_000, ms);
-    accounts[index] = { ...accounts[index], coolUntil: until, lastError: reason || accounts[index].lastError };
+    const prev = accounts[index];
+    accounts[index] = {
+      ...prev,
+      coolUntil: until,
+      lastError: reason || prev.lastError,
+      lastProbe: { outcome: 'rate-limited', message: reason || '上游限流', atMs: Date.now(), coolUntil: until },
+    };
+    await persist();
+  }
+
+  /** 记录凭据被拒或连通性失败（写 lastProbe；凭据被拒同时禁用直到重新登录/刷新成功）。 */
+  async function markUnavailable(id, { outcome = 'failed', message = '' } = {}) {
+    await load();
+    const index = accounts.findIndex((account) => account.id === id);
+    if (index === -1) return;
+    accounts[index] = {
+      ...accounts[index],
+      lastProbe: { outcome, message: String(message || '').slice(0, 120), atMs: Date.now() },
+      lastError: String(message || accounts[index].lastError || '').slice(0, 300),
+      ...(outcome === 'rejected' ? { disabled: true } : {}),
+    };
+    await persist();
+  }
+
+  /** 请求成功：清除冷却 / 探测失败 / 错误状态，让账号回到「可用」池。 */
+  async function markHealthy(id) {
+    const index = accounts.findIndex((account) => account.id === id);
+    if (index === -1) return;
+    const prev = accounts[index];
+    if (!prev.coolUntil && !prev.lastError && prev.lastProbe?.outcome === 'ok') return;
+    accounts[index] = {
+      ...prev,
+      coolUntil: 0,
+      lastError: '',
+      lastProbe: { outcome: 'ok', message: '请求成功', atMs: Date.now(), latencyMs: prev.lastProbe?.latencyMs ?? 0 },
+    };
     await persist();
   }
 
@@ -348,25 +482,37 @@ export function createAccountPool({
       return { id: chosen.id, reason: '没有账号勾选进池，回退到当前选用' };
     }
     const ranked = rankCandidates(inPool);
-    return { id: ranked[0].id, reason: '池已启用：可用 → 快过期先花 → 积分高 → 凭据新 → 优先级' };
+    return { id: ranked[0].id, reason: '池已启用：可用优先 → 临期积分先花（3天内） → 积分高（10分钟内读数） → 凭据晚过期' };
   }
 
-  /** 抽出排序（select 与 effective 共用一份规则）。 */
-  function rankCandidates(list) {
-    const horizon = Date.now() + 30 * 24 * 3600_000;
+  /** 抽出排序（select 与 effective 共用一份规则；纯函数只读缓存，不发任何网络请求）。 */
+  function rankCandidates(list, nowMs = Date.now()) {
     return [...list].sort((left, right) => {
-      const leftExpiring = nearestExpiryMs(left) !== undefined && nearestExpiryMs(left) <= horizon;
-      const rightExpiring = nearestExpiryMs(right) !== undefined && nearestExpiryMs(right) <= horizon;
-      if (leftExpiring !== rightExpiring) return leftExpiring ? -1 : 1;
-      if (leftExpiring && rightExpiring) return (nearestExpiryMs(left) ?? 0) - (nearestExpiryMs(right) ?? 0);
-      const leftCredits = left.quota?.balance;
-      const rightCredits = right.quota?.balance;
-      const leftKnown = typeof leftCredits === 'number';
-      const rightKnown = typeof rightCredits === 'number';
-      if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
-      if (leftKnown && rightKnown && leftCredits !== rightCredits) return rightCredits - leftCredits;
-      if ((right.priority ?? 0) !== (left.priority ?? 0)) return (right.priority ?? 0) - (left.priority ?? 0);
-      return (right.expiresAt ?? 0) - (left.expiresAt ?? 0);
+      // 1. 可用优先（正常选择前已过滤不可用；全量排序时兜底）
+      const leftOk = usableOf(left) ? 1 : 0;
+      const rightOk = usableOf(right) ? 1 : 0;
+      if (leftOk !== rightOk) return rightOk - leftOk;
+
+      // 2. 临期积分先花：3 天内到期的排前面；先到期先排；同到期时间临期积分多的优先
+      const leftExp = expiringSummaryOf(left.quota, nowMs);
+      const rightExp = expiringSummaryOf(right.quota, nowMs);
+      if (Boolean(leftExp) !== Boolean(rightExp)) return leftExp ? -1 : 1;
+      if (leftExp && rightExp) {
+        if (leftExp.nearestExpiryMs !== rightExp.nearestExpiryMs) return leftExp.nearestExpiryMs - rightExp.nearestExpiryMs;
+        if (leftExp.points !== rightExp.points) return rightExp.points - leftExp.points;
+      }
+
+      // 3. 积分高者优先（仅 10 分钟内的读数参与）
+      const leftCredits = freshBalance(left, nowMs);
+      const rightCredits = freshBalance(right, nowMs);
+      if ((leftCredits !== undefined) !== (rightCredits !== undefined)) return leftCredits !== undefined ? -1 : 1;
+      if (leftCredits !== undefined && rightCredits !== undefined && leftCredits !== rightCredits) return rightCredits - leftCredits;
+
+      // 4. 凭据更晚过期的优先
+      if ((right.expiresAt ?? 0) !== (left.expiresAt ?? 0)) return (right.expiresAt ?? 0) - (left.expiresAt ?? 0);
+
+      // 兜底的稳定平级：手动优先级高者先；其余保持原顺序（Array.sort 稳定）
+      return (right.priority ?? 0) - (left.priority ?? 0);
     });
   }
 
@@ -426,6 +572,9 @@ export function createAccountPool({
         expiresAt,
         lastRefreshAt: Math.floor(Date.now() / 1000),
         lastError: '',
+        coolUntil: 0,
+        disabled: false,
+        lastProbe: { outcome: 'ok', message: '令牌已刷新', atMs: Date.now() },
         orgCode: normalizeOrg(data.office_identity, account.orgCode),
       };
       await update(id, next);
@@ -564,11 +713,38 @@ export function createAccountPool({
       const value = num(data[key]);
       if (value !== null && value > 0) packages.push({ name: label, unit: 'points', total: value });
     }
+    // 查余额的同时读收入账单，推算各批次积分的到期时间（用于「临期积分先花」）。
+    // 账单失败不阻断余额返回，保留旧批次数。
+    let expiringBatches = account.quota?.expiringBatches ?? [];
+    try {
+      const items = [];
+      let cursor = '';
+      for (let page = 0; page < GRANT_BILLS_MAX_PAGES; page += 1) {
+        const params = new URLSearchParams({ 'paging.limit': '100', type: 'income' });
+        if (cursor) params.set('cursor', cursor);
+        const bills = await upstream.json(`${ENDPOINTS.bills}?${params.toString()}`, {
+          headers: desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }),
+          timeoutMs: cfg.timeouts.catalogMs,
+          secrets: [account.accessToken],
+        });
+        const pageItems = Array.isArray(bills?.data?.items) ? bills.data.items : [];
+        items.push(...pageItems);
+        const nextCursor = bills?.data?.next_cursor ?? bills?.data?.cursor ?? bills?.data?.paging?.next_cursor ?? '';
+        const hasMore = bills?.data?.has_more ?? bills?.data?.paging?.has_more ?? false;
+        if (!hasMore || !nextCursor || nextCursor === cursor) break;
+        cursor = nextCursor;
+      }
+      expiringBatches = computeExpiringBatches(items, num(data.available_points)).map((batch) => ({ ...batch }));
+    } catch (error) {
+      logger?.debug?.(`dsh-raccoon: 读取积分账单推算到期时间失败（忽略）${error?.message ?? error}`);
+    }
     const quota = {
       unit: 'points',
       balance: num(data.available_points),
       packages,
+      expiringBatches,
       fetchedAt: Math.floor(Date.now() / 1000),
+      fetchedAtMs: Date.now(),
     };
     await update(account.id, { quota });
     return quota;
@@ -671,6 +847,10 @@ export function createAccountPool({
         lastAliveOk: false,
         lastAliveMessage: message,
         lastError: message,
+        // 确认凭据被拒且无法自动续期：选号时按不可用处理（不再反复挑中打 401）
+        ...(authProblem && (account.refreshToken ?? '') === ''
+          ? { lastProbe: { outcome: 'rejected', message, atMs: Date.now() } }
+          : {}),
       });
       logger?.warn?.(`dsh-raccoon: 账号 ${account.name || account.id} 保活失败：${message}`);
       return { id, ok: false, message };
@@ -1293,6 +1473,8 @@ export function createAccountPool({
     markUsed,
     recordFailover,
     setCooldown,
+    markUnavailable,
+    markHealthy,
     effective,
     markError,
     refresh,

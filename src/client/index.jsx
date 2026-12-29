@@ -51,7 +51,7 @@ const DEFAULTS = {
   baseUrl: 'https://xiaohuanxiong.com',
   login: { callbackPort: 53682, sessionTtlMinutes: 10, appName: '商汤小浣熊' },
   accounts: {
-    autoSelect: 'round-robin',
+    autoSelect: 'rule',
     autoKeepAlive: true,
     keepAliveMinutes: 30,
     refreshBeforeExpiryMinutes: 30,
@@ -1642,7 +1642,8 @@ function AdvancedTab({ settings }) {
           sub
           description="多个账号时按哪种顺序挑号发请求。"
           control={(
-            <Select value={accounts.autoSelect ?? 'round-robin'} onChange={(event) => { void settings.setField('accounts', { ...accounts, autoSelect: event.target.value }); }}>
+            <Select value={accounts.autoSelect ?? 'rule'} onChange={(event) => { void settings.setField('accounts', { ...accounts, autoSelect: event.target.value }); }}>
+              <option value="rule">规则优先（可用/临期/积分/凭据）</option>
               <option value="round-robin">轮询</option>
               <option value="first">固定第一个</option>
               <option value="least-used">最久未用</option>

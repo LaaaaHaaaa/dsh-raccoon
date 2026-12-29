@@ -208,6 +208,7 @@ export class RaccoonAdapter extends LlmAdapter {
           const usage = projector.usage;
           this.logger?.info?.(`dsh-raccoon: ${entry.id} ${Date.now() - startedAt}ms account=${account.name} in=${usage?.inputTokens ?? '?'} out=${usage?.outputTokens ?? '?'}`);
         }
+        void this.pool.markHealthy?.(account.id).catch(() => undefined);
         void this.pool.markUsed(account.id, this.pool.effective?.().reason ?? '').catch(() => undefined);
         return;
       } catch (error) {
@@ -230,6 +231,7 @@ export class RaccoonAdapter extends LlmAdapter {
             if (attempt < attempts) continue;
           } catch (refreshError) {
             this.logger?.warn?.(`dsh-raccoon: 强制刷新令牌失败：${refreshError?.message ?? refreshError}`);
+            void this.pool.markUnavailable?.(account.id, { outcome: 'rejected', message: '凭据被拒且刷新令牌失败' }).catch(() => undefined);
           }
         }
         // 限流：给这个账号设冷却，避免下一轮又挑到它。
@@ -283,6 +285,11 @@ export class RaccoonAdapter extends LlmAdapter {
           if (emitted) {
             yield* projector.finalize({ failure: { code, message: error?.message ?? String(error) } });
             return;
+          }
+          if (AUTH_CODES.has(code)) {
+            void this.pool.markUnavailable?.(account.id, { outcome: 'rejected', message: error?.message ?? '凭据被拒' }).catch(() => undefined);
+          } else if (code === UPSTREAM_CODE.TRANSPORT || code === UPSTREAM_CODE.TIMEOUT || code === UPSTREAM_CODE.SERVER) {
+            void this.pool.markUnavailable?.(account.id, { outcome: 'failed', message: error?.message ?? '连通性失败' }).catch(() => undefined);
           }
           void this.pool.markError(account.id, error?.message ?? String(error)).catch(() => undefined);
           throw toLlmError(error, 'TRANSPORT');

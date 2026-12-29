@@ -25,7 +25,7 @@ t('空配置全部落默认值', () => {
   assert.equal(cfg.enabled, true);
   assert.equal(cfg.baseUrl, 'https://xiaohuanxiong.com');
   assert.equal(cfg.login.callbackPort, 53682);
-  assert.equal(cfg.accounts.autoSelect, 'round-robin');
+  assert.equal(cfg.accounts.autoSelect, 'rule');
   assert.equal(cfg.accounts.keepAliveMinutes, 30);
   assert.equal(cfg.accounts.autoKeepAlive, true);
   assert.equal(cfg.accounts.writeBackDesktop, true);
@@ -56,7 +56,7 @@ t('非法值夹回而不是抛错', () => {
   assert.equal(cfg.baseUrl, 'https://xiaohuanxiong.com');
   assert.equal(cfg.login.callbackPort, 65535);
   assert.equal(cfg.login.sessionTtlMinutes, 1);
-  assert.equal(cfg.accounts.autoSelect, 'round-robin');
+  assert.equal(cfg.accounts.autoSelect, 'rule');
   assert.equal(cfg.accounts.keepAliveMinutes, 0);
   assert.equal(cfg.accounts.autoKeepAlive, true, '非布尔值回落默认 true');
   assert.equal(cfg.accounts.refreshBeforeExpiryMinutes, 10080);

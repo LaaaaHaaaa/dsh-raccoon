@@ -105,7 +105,13 @@ await t('upsert 保留原有设备身份与创建时间', async () => {
 });
 
 await t('选号策略：first / least-used / 跳过停用', async () => {
-  const { pool } = makePool({ config: cfgFirst });
+  const pool = accountsMod.createAccountPool({
+    getDshCredentials: () => undefined,
+    upstream: makeUpstream(),
+    getConfig: () => readRaccoonConfig({ accounts: { autoSelect: 'first' } }),
+    logger: null,
+    ...paths(),
+  });
   await pool.upsert(makeAccount({ id: 's1', lastUsedAt: 100 }));
   await pool.upsert(makeAccount({ id: 's2', uid: 's2', lastUsedAt: 50 }));
   await pool.upsert(makeAccount({ id: 's3', uid: 's3', disabled: true }));
@@ -120,11 +126,23 @@ await t('选号策略：first / least-used / 跳过停用', async () => {
   await least.upsert(makeAccount({ id: 'l1', uid: 'l1', lastUsedAt: 100 }));
   await least.upsert(makeAccount({ id: 'l2', uid: 'l2', lastUsedAt: 50 }));
   assert.equal(least.select().id, 'l2', 'least-used 取最久未用');
-  // 轮询：连续两次不同
-  const rr = accountsMod.createAccountPool({
+  // 默认 rule：固定取规则排序第一名
+  const rule = accountsMod.createAccountPool({
     getDshCredentials: () => undefined,
     upstream: makeUpstream(),
     getConfig: () => readRaccoonConfig({}),
+    logger: null,
+    ...paths(),
+  });
+  await rule.upsert(makeAccount({ id: 'k1', uid: 'k1', expiresAt: Math.floor(Date.now() / 1000) + 100 }));
+  await rule.upsert(makeAccount({ id: 'k2', uid: 'k2', expiresAt: Math.floor(Date.now() / 1000) + 99999 }));
+  assert.equal(rule.select()?.id, 'k2', '默认规则优先取凭据更晚到期者');
+  assert.equal(rule.select()?.id, 'k2', '规则模式连续选同一最优账号');
+  // 显式 round-robin：连续两次不同
+  const rr = accountsMod.createAccountPool({
+    getDshCredentials: () => undefined,
+    upstream: makeUpstream(),
+    getConfig: () => readRaccoonConfig({ accounts: { autoSelect: 'round-robin' } }),
     logger: null,
     ...paths(),
   });
@@ -132,7 +150,7 @@ await t('选号策略：first / least-used / 跳过停用', async () => {
   await rr.upsert(makeAccount({ id: 'r2', uid: 'r2' }));
   const a = rr.select()?.id;
   const b = rr.select()?.id;
-  assert.notEqual(a, b, '轮询应切换账号');
+  assert.notEqual(a, b, '显式配置轮询时应切换账号');
   await pool.remove('s1');
   await pool.remove('s2');
 });
@@ -199,7 +217,9 @@ await t('acquire 没账号时给出可执行的登录提示', async () => {
 
 await t('fetchBalance 归一化可用积分与分项', async () => {
   const { pool } = makePool({
-    jsonHandler: async () => ({ code: 0, data: { available_points: 4200, daily_points: 100, reward_points: 3000, topup_points: 0 } }),
+    jsonHandler: async (path) => path.includes('/bills')
+      ? { code: 0, data: { items: [] } }
+      : { code: 0, data: { available_points: 4200, daily_points: 100, reward_points: 3000, topup_points: 0 } },
   });
   await pool.upsert(makeAccount({ id: 'bal-1' }));
   const quota = await pool.fetchBalance('bal-1');
@@ -210,19 +230,86 @@ await t('fetchBalance 归一化可用积分与分项', async () => {
 });
 
 
-await t('池排序：快过期先花 > 积分高；未勾选的不进池', async () => {
+const freshQuota = (balance, expiringBatches = []) => ({
+  balance,
+  packages: [],
+  expiringBatches,
+  fetchedAtMs: Date.now(),
+});
+
+await t('池排序：3 天临期先花（先到期 > 同到期多者 > 积分高）且未勾选不进池', async () => {
   const cfg2 = readRaccoonConfig({});
   const upstream = makeUpstream();
   const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => cfg2, logger: null, ...paths() });
-  const soon = new Date(Date.now() + 3 * 86400_000).toISOString();
-  await pool.upsert(makeAccount({ id: 'p1', uid: 'p1', quota: { balance: 9000, packages: [{ name: 'x', total: 9000, expiresAt: soon }] } }));
-  await pool.upsert(makeAccount({ id: 'p2', uid: 'p2', quota: { balance: 100, packages: [] } }));
-  await pool.upsert(makeAccount({ id: 'p3', uid: 'p3', inPool: false, quota: { balance: 99999 } }));
+  const now = Date.now();
+  const d1 = now + 1 * 86400_000;
+  const d2 = now + 2 * 86400_000;
+  const d10 = now + 10 * 86400_000; // 超出 3 天窗口不算临期
+  await pool.upsert(makeAccount({ id: 'p1', uid: 'p1', expiresAt: Math.floor(now / 1000) + 3600, quota: freshQuota(9000, [{ name: 'd2', total: 500, expiresAt: d2 }]) }));
+  await pool.upsert(makeAccount({ id: 'p2', uid: 'p2', expiresAt: Math.floor(now / 1000) + 3600, quota: freshQuota(100, [{ name: 'd1', total: 50, expiresAt: d1 }]) }));
+  await pool.upsert(makeAccount({ id: 'p3', uid: 'p3', inPool: false, expiresAt: Math.floor(now / 1000) + 3600, quota: freshQuota(99999, [{ name: 'd0', total: 999, expiresAt: now + 3600_000 }]) }));
   pool.setPool({ poolEnabled: true });
-  assert.equal(pool.select().id, 'p1', '快过期额度优先花掉');
+  assert.equal(pool.select().id, 'p2', '更先到期的临期批次优先，即使临期积分少');
+
+  await pool.upsert(makeAccount({ id: 'p4', uid: 'p4', expiresAt: Math.floor(now / 1000) + 3600, quota: freshQuota(50, [{ name: 'd1-more', total: 300, expiresAt: d1 }]) }));
+  assert.equal(pool.select().id, 'p4', '同一到期时间，临期积分多的优先');
+
+  // 10 天到期不算临期：进入积分比较
+  await pool.upsert(makeAccount({ id: 'p5', uid: 'p5', expiresAt: Math.floor(now / 1000) + 3600, quota: freshQuota(20000, [{ name: 'd10', total: 20000, expiresAt: d10 }]) }));
+  await pool.upsert(makeAccount({ id: 'p6', uid: 'p6', expiresAt: Math.floor(now / 1000) + 3600, quota: freshQuota(3000) }));
+  const byRule = pool.select();
+  assert.ok(['p2', 'p4'].includes(byRule.id), '有临期积分仍压过无临期的高分账号');
+  pool.setPool({ poolEnabled: true });
+  await pool.remove('p4'); await pool.remove('p5'); await pool.remove('p6');
   pool.setPool({ poolEnabled: false, selectedId: 'p2' });
   assert.equal(pool.select().id, 'p2', '池关掉时用当前选用');
   await pool.remove('p1'); await pool.remove('p2'); await pool.remove('p3');
+});
+
+await t('规则 1：限流未恢复 / 凭据被拒 / 连通性失败排最后且不参与选择，冷却到期自动恢复', async () => {
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream: makeUpstream(), getConfig: () => readRaccoonConfig({}), logger: null, ...paths() });
+  pool.setPool({ poolEnabled: true });
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  await pool.upsert(makeAccount({ id: 'ok', uid: 'ok', expiresAt: future, quota: freshQuota(100) }));
+  await pool.upsert(makeAccount({ id: 'cool', uid: 'cool', expiresAt: future, quota: freshQuota(99999) }));
+  await pool.upsert(makeAccount({ id: 'rej', uid: 'rej', expiresAt: future, quota: freshQuota(99999), lastProbe: { outcome: 'rejected', message: '401', atMs: Date.now() } }));
+  await pool.upsert(makeAccount({ id: 'net', uid: 'net', expiresAt: future, quota: freshQuota(99999), lastProbe: { outcome: 'failed', message: 'timeout', atMs: Date.now() } }));
+  await pool.setCooldown('cool', 60_000, '限流');
+  assert.equal(pool.select().id, 'ok', '其它三类不可用账号积分再高也不能选中');
+  assert.equal(pool.views().find((v) => v.id === 'cool').usable, false);
+  assert.equal(pool.views().find((v) => v.id === 'rej').usable, false);
+
+  // 冷却过期后自动恢复（不需要手动清除 coolUntil 字段）
+  await pool.update('cool', { coolUntil: Date.now() - 1 });
+  await pool.update('rej', { disabled: false, lastProbe: null });
+  await pool.update('net', { lastProbe: null });
+  await pool.update('ok', { expiresAt: Math.floor(Date.now() / 1000) + 60 });
+  assert.equal(pool.select().id, 'cool', '冷却到期后凭据更晚过期的账号优先');
+  assert.equal(pool.usableOf(pool.get('cool')), true);
+
+  // markHealthy 清除冷却与探测失败
+  await pool.markHealthy('cool');
+  assert.equal(pool.get('cool').coolUntil, 0);
+  for (const id of ['ok', 'cool', 'rej', 'net']) await pool.remove(id);
+});
+
+await t('规则 3：积分只在 10 分钟新鲜读数参与；普通选号纯读缓存不发网络请求', async () => {
+  let upstreamCalls = 0;
+  const upstream = makeUpstream({ jsonHandler: () => { upstreamCalls += 1; return { code: 0, data: {} }; } });
+  const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream, getConfig: () => readRaccoonConfig({}), logger: null, ...paths() });
+  pool.setPool({ poolEnabled: true });
+  const now = Date.now();
+  await pool.upsert(makeAccount({ id: 'stale-rich', uid: 'stale-rich', expiresAt: Math.floor(now / 1000) + 1000, quota: { balance: 99999, packages: [], fetchedAtMs: now - 11 * 60_000 } }));
+  await pool.upsert(makeAccount({ id: 'fresh-poor', uid: 'fresh-poor', expiresAt: Math.floor(now / 1000) + 1000, quota: freshQuota(500) }));
+  assert.equal(pool.select().id, 'fresh-poor', '11 分钟前的积分不参与比较，新鲜读数胜');
+  assert.equal(upstreamCalls, 0, '普通 select 绝不能发上游请求');
+
+  // 无临期 + 都无新鲜积分时，比较凭据更晚过期
+  await pool.update('stale-rich', { quota: { balance: 99999, packages: [], fetchedAtMs: now - 11 * 60_000 }, expiresAt: Math.floor(now / 1000) + 5000 });
+  await pool.update('fresh-poor', { quota: { balance: 500, packages: [], fetchedAtMs: now - 11 * 60_000 } });
+  assert.equal(pool.select().id, 'stale-rich', '积分都过期时凭据更晚过期的优先');
+  assert.equal(upstreamCalls, 0);
+  await pool.remove('stale-rich'); await pool.remove('fresh-poor');
 });
 
 await t('导入：兼容 platform-accounts（IAM）与本插件导出格式', async () => {
@@ -402,8 +489,8 @@ await t('冷却中的账号不参与选号', async () => {
 
 await t('effective 预测与换号记录可读', async () => {
   const pool = accountsMod.createAccountPool({ getDshCredentials: () => undefined, upstream: makeUpstream(), getConfig: () => cfg, logger: null, ...paths() });
-  await pool.upsert(makeAccount({ id: 'e1', uid: 'e1', quota: { balance: 10 } }));
-  await pool.upsert(makeAccount({ id: 'e2', uid: 'e2', quota: { balance: 99 } }));
+  await pool.upsert(makeAccount({ id: 'e1', uid: 'e1', quota: freshQuota(10) }));
+  await pool.upsert(makeAccount({ id: 'e2', uid: 'e2', quota: freshQuota(99) }));
   pool.setPool({ poolEnabled: true });
   const eff = pool.effective();
   assert.equal(eff.id, 'e2', '积分高的优先');

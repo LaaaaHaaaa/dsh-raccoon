@@ -35,7 +35,7 @@ export const CONFIG_DEFAULTS = Object.freeze({
     appName: '商汤小浣熊',
   },
   accounts: {
-    autoSelect: 'round-robin',
+    autoSelect: 'rule',
     autoKeepAlive: true,
     keepAliveMinutes: 30,
     refreshBeforeExpiryMinutes: 30,
@@ -151,7 +151,7 @@ export const Config = z.object({
   accounts: z
     .object({
       autoSelect: z
-        .union([z.const('round-robin'), z.const('first'), z.const('least-used')])
+        .union([z.const('rule'), z.const('round-robin'), z.const('first'), z.const('least-used')])
         .default(CONFIG_DEFAULTS.accounts.autoSelect)
         
         .description('多账号自动选号策略'),
@@ -401,7 +401,7 @@ export function readRaccoonConfig(raw) {
   const debug = asObject(plain.debug);
   const base = normalizeBaseUrl(plain.baseUrl);
   const imageMode = images.mode === 'on' || images.mode === 'off' ? images.mode : 'auto';
-  const autoSelect = ['round-robin', 'first', 'least-used'].includes(accounts.autoSelect)
+  const autoSelect = ['rule', 'round-robin', 'first', 'least-used'].includes(accounts.autoSelect)
     ? accounts.autoSelect
     : CONFIG_DEFAULTS.accounts.autoSelect;
   const effortMap = {};

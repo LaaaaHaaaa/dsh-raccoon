@@ -172,7 +172,7 @@ export function createRaccoonRoutesHandler(deps) {
     for (const view of views) {
       const balance = view.quota?.balance;
       if (typeof balance === 'number') totals.points += balance;
-      if (!view.disabled) totals.usable += 1;
+      if (view.usable) totals.usable += 1;
       if (view.expiresInSec > 0 && view.expiresInSec < 24 * 3600) totals.expiringSoon += 1;
     }
     void now;
@@ -571,7 +571,7 @@ export function createRaccoonRoutesHandler(deps) {
                 if (text.length >= 8) break;
               }
               const probe = { outcome: 'ok', message: (text.trim() || '可用').slice(0, 60), atMs: Date.now(), latencyMs: Date.now() - started };
-              await pool.update(id, { lastProbe: probe });
+              await pool.update(id, { lastProbe: probe, coolUntil: 0, lastError: '' });
               sendJson(res, 200, { ok: true, probe });
             } catch (error) {
               const code = error?.code ?? 'UNKNOWN';
@@ -579,7 +579,11 @@ export function createRaccoonRoutesHandler(deps) {
                 : code === UPSTREAM_CODE.QUOTA ? 'out-of-credit'
                   : code === UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED || code === UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID ? 'rejected' : 'failed';
               const probe = { outcome, message: redact(error?.message ?? String(error)), atMs: Date.now(), latencyMs: Date.now() - started };
-              await pool.update(id, { lastProbe: probe, ...(outcome === 'rejected' ? { disabled: true } : {}) });
+              await pool.update(id, {
+                lastProbe: probe,
+                ...(outcome === 'rate-limited' ? { coolUntil: Date.now() + 5 * 60_000 } : {}),
+                ...(outcome === 'rejected' ? { disabled: true } : {}),
+              });
               sendJson(res, 200, { ok: false, probe });
             }
             return true;
