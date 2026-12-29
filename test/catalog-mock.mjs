@@ -74,9 +74,36 @@ await t('includeHidden=false 时过滤内部模型', async () => {
 await t('disabledModels 不暴露给选择器', async () => {
   const { catalog } = build({ config: { catalog: { disabledModels: ['vl-2'] } } });
   const entries = await catalog.list();
-  assert.deepEqual(entries.map((e) => e.id), ['glm-5', 'raccoon-090dd3']);
-  const models = entries.map((entry) => catalog.toModelInfo(entry));
-  assert.ok(!models.some((m) => m.id === 'vl-2'));
+  // catalog.list 保留完整目录供设置面板展示勾选状态；选择器过滤由 adapter.listModels 负责
+  assert.ok(entries.some((e) => e.id === 'vl-2'));
+});
+
+await t('上下文覆盖：统一 1M 与单模型覆盖优先于上游 512k', async () => {
+  const { normalizeModel } = await import('../src/catalog.js');
+  const cfg = readRaccoonConfig({
+    catalog: { contextWindowOverride: 1048576, modelContextWindows: { 'glm-5': 300000 } },
+  });
+  const up = (id, cw) => ({ model_name: id, params: { context_window: cw } });
+  assert.equal(normalizeModel(up('glm-5', 512000), cfg).contextWindow, 300000);
+  assert.equal(normalizeModel(up('vl-2', 512000), cfg).contextWindow, 1048576);
+  assert.equal(normalizeModel(up('vl-2', 512000), readRaccoonConfig({})).contextWindow, 512000);
+});
+
+await t('推理强度：按模型默认档位夹取到支持列表，显式配置优先生效', async () => {
+  const { normalizeModel, nearestSupportedEffort } = await import('../src/catalog.js');
+  // 模型只支持 Minimal/Medium/Max（不可关闭思考）
+  const params = { raccoon_thinking: { managed: true, supported: true, can_disable: false, display_levels: [{ value: 'level_1', label: 'Minimal' }, { value: 'level_3', label: 'Medium' }, { value: 'level_5', label: 'Max' }] } };
+  assert.deepEqual(nearestSupportedEffort(['minimal', 'medium', 'xhigh'], 'high'), 'medium');
+  assert.deepEqual(nearestSupportedEffort(['minimal', 'low', 'high', 'xhigh'], 'medium'), 'low');
+  assert.deepEqual(nearestSupportedEffort(['minimal', 'medium', 'xhigh'], 'none'), 'minimal');
+  const mGlobal = normalizeModel({ model_name: 'm1', params }, readRaccoonConfig({ generation: { defaultEffort: 'low' } }));
+  assert.deepEqual(mGlobal.efforts, ['minimal', 'medium', 'xhigh']);
+  assert.equal(mGlobal.defaultEffort, 'minimal');
+  const mPerModel = normalizeModel({ model_name: 'm1', params }, readRaccoonConfig({
+    generation: { defaultEffort: 'high' },
+    catalog: { modelEfforts: { m1: 'medium' } },
+  }));
+  assert.equal(mPerModel.defaultEffort, 'medium');
 });
 
 await t('思考档位按 raccoon_thinking 归一（含 can_disable）', async () => {

@@ -10,6 +10,7 @@ export const UPSTREAM_CODE = Object.freeze({
   AUTH: 'AUTH',
   ACCOUNT_SIGN_IN_REQUIRED: 'ACCOUNT_SIGN_IN_REQUIRED',
   ACCOUNT_TOKEN_INVALID: 'ACCOUNT_TOKEN_INVALID',
+  MODEL_FORBIDDEN: 'MODEL_FORBIDDEN',
   QUOTA: 'QUOTA',
   RATE_LIMIT: 'RATE_LIMIT',
   SERVER: 'SERVER',
@@ -28,6 +29,7 @@ const BIZ_CODES = Object.freeze({
   200001: { code: UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED, message: '登录已失效，请重新登录' },
   200003: { code: UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID, message: '令牌无效或已过期，请重新登录' },
   200109: { code: UPSTREAM_CODE.RATE_LIMIT, message: '请求过于频繁，稍后再试', retriable: true },
+  200114: { code: UPSTREAM_CODE.MODEL_FORBIDDEN, message: '小浣熊拒绝当前账号访问该模型', retriable: false },
   200035: { code: UPSTREAM_CODE.INVALID_REQUEST, message: '授权码已失效或已被使用，请重新发起登录' },
 });
 
@@ -77,7 +79,15 @@ export function classifyFailure(status, payload, retryAfterMs) {
   if (/unsupported_content|仅支持文本/u.test(`${message} ${detail}`)) {
     return { code: UPSTREAM_CODE.UNSUPPORTED_CONTENT, message: `${message}${detail ? `（${detail}）` : ''}`, retriable: false, bizCode: numeric || undefined };
   }
-  if (status === 401 || status === 403) return { code: UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED, message, retriable: false };
+  // 403 的「当前请求无权访问模型服务」(200114) 是模型/设备权限拦截，不是令牌过期！
+  // 若错归为 ACCOUNT_SIGN_IN_REQUIRED，DSH 聊天界面会把它统一显示成「请先登录 DeepSeek」。
+  if (status === 403) {
+    if (/无权访问|forbidden|permission/i.test(`${message} ${detail}`)) {
+      return { code: UPSTREAM_CODE.MODEL_FORBIDDEN, message: `小浣熊模型访问被拒（403，code=${numeric || 200114}）：${message}${detail ? `（${detail}）` : ''}`, retriable: false, bizCode: numeric || 200114 };
+    }
+    return { code: UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED, message: `小浣熊拒绝请求（403）：${message}`, retriable: false, bizCode: numeric || undefined };
+  }
+  if (status === 401) return { code: UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED, message: `小浣熊令牌已失效（401）：${message}`, retriable: false, bizCode: numeric || undefined };
   if (status === 402) return { code: UPSTREAM_CODE.QUOTA, message, retriable: false };
   if (status === 408) return { code: UPSTREAM_CODE.TIMEOUT, message, retriable: true };
   if (status === 429) return { code: UPSTREAM_CODE.RATE_LIMIT, message, retriable: true, retryAfterMs };

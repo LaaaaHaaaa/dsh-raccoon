@@ -167,13 +167,17 @@ export function buildChatBody({ model, options, cfg, entry, imageUrls, systemTex
   if (Array.isArray(options.stop) && options.stop.length > 0) body.stop = options.stop.slice(0, 8);
 
   if (cfg.reasoning.enabled) {
-    const effort = normEffort(options.reasoningEffort) || cfg.generation.defaultEffort;
+    const requested = normEffort(options.reasoningEffort);
+    let effort = requested || normEffort(entry?.defaultEffort) || cfg.generation.defaultEffort;
     if (effort !== '') {
       const supported = Array.isArray(entry?.efforts) && entry.efforts.length > 0 ? entry.efforts : null;
-      const usable = supported === null || supported.includes(effort);
-      const mapped = usable ? cfg.reasoning.effortMap[effort] : undefined;
+      if (supported !== null && !supported.includes(effort) && entry?.defaultEffort && supported.includes(entry.defaultEffort)) {
+        effort = entry.defaultEffort;
+      }
+      const usableNow = supported === null || supported.includes(effort);
+      const mapped = usableNow ? cfg.reasoning.effortMap[effort] : undefined;
       // 官方只认私有字段 raccoon_thinking_level；标准 reasoning_effort 会被上游剥离。
-      if (typeof mapped === 'string' && mapped !== '') body.raccoon_thinking_level = mapped;
+      if (usableNow && typeof mapped === 'string' && mapped !== '') body.raccoon_thinking_level = mapped;
     }
   }
 

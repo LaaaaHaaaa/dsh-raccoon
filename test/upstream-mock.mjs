@@ -104,7 +104,8 @@ t('JWT 解析与到期 / IAM 判定', () => {
 
 t('用户信息解析（个人号 / 企业号 / 可信设备）', () => {
   const personal = parseUserInfo({ id: 42, name: '小明', office_identity: 'personal', trusted_device: { device_id: 'dev-1' } });
-  assert.deepEqual(personal, { uid: '42', name: '小明', orgCode: '', trustedDeviceId: 'dev-1', avatar: '' });
+  assert.deepEqual(personal, { uid: '42', name: '小明', phone: '', nationCode: '', orgCode: '', trustedDeviceId: 'dev-1', avatar: '' });
+  assert.equal(parseUserInfo({ id: 1, phone: '13800138000' }).phone, '13800138000');
   const enterprise = parseUserInfo({ id: 'u-9', office_identity: 'org-abc' });
   assert.equal(enterprise.orgCode, 'org-abc');
   assert.equal(parseUserInfo(null).uid, '');

@@ -41,6 +41,11 @@ export const CONFIG_DEFAULTS = Object.freeze({
     refreshBeforeExpiryMinutes: 30,
     grantDesktopPoints: true,
     writeBackDesktop: true,
+    autoWinterCheckin: true,
+    autoCheckinIntervalMinutes: 30,
+    checkinActivityCodes: [],
+    autoDailyCheckin: true,
+    autoDesktopSwitchCheckin: true,
   },
   generation: {
     contextWindow: 200_000,
@@ -94,6 +99,9 @@ export const CONFIG_DEFAULTS = Object.freeze({
     ttlMs: 5 * 60_000,
     includeHidden: true,
     disabledModels: [],
+    contextWindowOverride: 0,
+    modelContextWindows: {},
+    modelEfforts: {},
   },
   debug: {
     logRequests: false,
@@ -170,6 +178,26 @@ export const Config = z.object({
         .default(CONFIG_DEFAULTS.accounts.writeBackDesktop)
         
         .description('从桌面端导入的账号在刷新令牌后写回 ~/.box-agent/config/auth.json（避免客户端掉登录）'),
+      autoWinterCheckin: z
+        .boolean()
+        .default(CONFIG_DEFAULTS.accounts.autoWinterCheckin)
+        .description('DSH 常驻期间自动执行桌面客户端社区打卡（仅在进行中活动未打卡时运行，活动结束自动跳过）'),
+      autoCheckinIntervalMinutes: z
+        .number()
+        .default(CONFIG_DEFAULTS.accounts.autoCheckinIntervalMinutes)
+        .description('自动打卡检查间隔（分钟，最小 5）'),
+      checkinActivityCodes: z
+        .array(z.string())
+        .default([])
+        .description('额外监测的活动 code 列表（未来新活动上线时可在此追加）'),
+      autoDailyCheckin: z
+        .boolean()
+        .default(CONFIG_DEFAULTS.accounts.autoDailyCheckin)
+        .description('每日积分签到自动领取总开关（按账号逐个查询/领取；官方要求滑块验证码的账号会如实标为需官网领取）'),
+      autoDesktopSwitchCheckin: z
+        .boolean()
+        .default(CONFIG_DEFAULTS.accounts.autoDesktopSwitchCheckin)
+        .description('社区活动打卡自动逐个切换本机桌面客户端到对应账号完成打卡（完成后自动恢复原桌面账号）'),
     })
     .default({ ...CONFIG_DEFAULTS.accounts })
     .volatile()
@@ -261,6 +289,18 @@ export const Config = z.object({
         .default([])
         
         .description('在 DSH 里停用的模型（仍保留在目录里，只是不暴露给选择器）'),
+      contextWindowOverride: z
+        .number()
+        .default(CONFIG_DEFAULTS.catalog.contextWindowOverride)
+        .description('统一上下文覆盖（token）：0 = 跟随上游目录；1048576 = 1M'),
+      modelContextWindows: z
+        .dict(z.number())
+        .default({})
+        .description('按模型单独覆盖上下文窗口（token）'),
+      modelEfforts: z
+        .dict(z.string())
+        .default({})
+        .description('按模型单独指定默认推理强度（DSH 档位：none/minimal/low/medium/high/xhigh）'),
     })
     .default({ ...CONFIG_DEFAULTS.catalog })
     .volatile()
@@ -380,6 +420,13 @@ export function readRaccoonConfig(raw) {
       refreshBeforeExpiryMinutes: cleanNumber(accounts.refreshBeforeExpiryMinutes, CONFIG_DEFAULTS.accounts.refreshBeforeExpiryMinutes, 0, 10_080),
       grantDesktopPoints: cleanBool(accounts.grantDesktopPoints, CONFIG_DEFAULTS.accounts.grantDesktopPoints),
       writeBackDesktop: cleanBool(accounts.writeBackDesktop, CONFIG_DEFAULTS.accounts.writeBackDesktop),
+      autoWinterCheckin: cleanBool(accounts.autoWinterCheckin, CONFIG_DEFAULTS.accounts.autoWinterCheckin),
+      autoCheckinIntervalMinutes: cleanNumber(accounts.autoCheckinIntervalMinutes, CONFIG_DEFAULTS.accounts.autoCheckinIntervalMinutes, 5, 1_440),
+      checkinActivityCodes: Array.isArray(accounts.checkinActivityCodes)
+        ? accounts.checkinActivityCodes.map((v) => String(v).trim()).filter(Boolean).slice(0, 20)
+        : [],
+      autoDailyCheckin: cleanBool(accounts.autoDailyCheckin, CONFIG_DEFAULTS.accounts.autoDailyCheckin),
+      autoDesktopSwitchCheckin: cleanBool(accounts.autoDesktopSwitchCheckin, CONFIG_DEFAULTS.accounts.autoDesktopSwitchCheckin),
     },
     generation: {
       contextWindow: cleanNumber(generation.contextWindow, CONFIG_DEFAULTS.generation.contextWindow, 1_000, 4_000_000),
@@ -429,6 +476,24 @@ export function readRaccoonConfig(raw) {
       disabledModels: Array.isArray(catalog.disabledModels)
         ? [...new Set(catalog.disabledModels.map((item) => cleanString(item, '', BOUNDS.maxTextLength)).filter(Boolean))].slice(0, 400)
         : [],
+      contextWindowOverride: cleanNumber(catalog.contextWindowOverride, 0, 0, 4_000_000),
+      modelContextWindows: (() => {
+        const out = {};
+        for (const [k, v] of Object.entries(asObject(catalog.modelContextWindows))) {
+          const n = Number(v);
+          if (k && Number.isFinite(n) && n > 0) out[k] = Math.min(4_000_000, Math.max(1_000, Math.round(n)));
+        }
+        return out;
+      })(),
+      modelEfforts: (() => {
+        const out = {};
+        const valid = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+        for (const [k, v] of Object.entries(asObject(catalog.modelEfforts))) {
+          const s = String(v ?? '').trim().toLowerCase();
+          if (k && valid.has(s)) out[k] = s === 'max' ? 'xhigh' : s;
+        }
+        return out;
+      })(),
     },
     debug: {
       logRequests: cleanBool(debug.logRequests, CONFIG_DEFAULTS.debug.logRequests),

@@ -100,7 +100,7 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
     gc();
     const cfg = getConfig();
     const sessionId = crypto.randomUUID();
-    const state = crypto.randomBytes(16).toString('hex');
+    const state = crypto.randomBytes(32).toString('hex');
     const server = await listen(cfg.login.callbackPort);
     const port = server.address().port;
     const redirect = `http://127.0.0.1:${port}${CALLBACK_PATH}`;
@@ -192,6 +192,7 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
         id: info.uid,
         uid: info.uid,
         name: info.name || `小浣熊 ${info.uid.slice(-6)}`,
+        phone: info.phone,
         orgCode: info.orgCode,
         avatar: info.avatar,
         accessToken,
@@ -388,6 +389,7 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
       id: info.uid,
       uid: info.uid,
       name: info.name || `小浣熊 ${info.uid.slice(-6)}`,
+      phone: info.phone,
       orgCode: info.orgCode,
       avatar: info.avatar,
       accessToken,

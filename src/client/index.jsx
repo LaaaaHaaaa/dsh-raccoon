@@ -1,9 +1,11 @@
 /**
  * dsh-raccoon 客户端：设置面板里的「商汤小浣熊」分区 + 输入框积分胶囊。
  *
- * 界面结构沿用 dsh-qwenwork 的四标签布局（连接 / 账号与额度 / 模型 / 高级设置），
- * 组件走 dsh-provider-ui。与 qwenwork 一样，**登录在插件里完成**：
- * 点「开始登录」→ 打开官方授权页 → 浏览器回调到本机回环端口 → 插件换令牌并保存账号。
+ * 布局参考 dsh-connect-workbuddy 的账号池表格形态：
+ *  - 四个标签：账号 / 签到打卡 / 模型 / 高级设置（不再有重复的「登录」标签、也不再有全局视角含糊的「活动与诊断」）。
+ *  - 登录入口统一收进「添加账号」弹窗（浏览器授权 / 微信扫码 / 导入凭据三选一），登录结果直接展示手机号与昵称。
+ *  - 签到与社区打卡都以「账号」为最小单位展示与执行，每行清楚标注手机号或备注，杜绝不知道在给谁打卡。
+ *  - 每个账号支持手机号自动回显 + 自定义备注（拿不到手机号时也能一眼认出账号）。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -14,8 +16,8 @@ import {
   ComposerQuotaPill,
   ConfirmButton,
   EmptyState,
-  Grid,
   KeyValueRow,
+  Modal,
   ModelList,
   Notice,
   PopoverDivider,
@@ -29,12 +31,11 @@ import {
   SettingsRow,
   SettingsTabs,
   Stack,
-  StatusDot,
   Switch,
   Tag,
   Text,
-  Textarea,
   TextInput,
+  Textarea,
   commitDshConfigForm,
   registerComposerQuotaSlot,
   registerProviderSettings,
@@ -49,7 +50,17 @@ const DEFAULTS = {
   enabled: true,
   baseUrl: 'https://xiaohuanxiong.com',
   login: { callbackPort: 53682, sessionTtlMinutes: 10, appName: '商汤小浣熊' },
-  accounts: { autoSelect: 'round-robin', autoKeepAlive: true, keepAliveMinutes: 30, refreshBeforeExpiryMinutes: 30, grantDesktopPoints: true },
+  accounts: {
+    autoSelect: 'round-robin',
+    autoKeepAlive: true,
+    keepAliveMinutes: 30,
+    refreshBeforeExpiryMinutes: 30,
+    grantDesktopPoints: true,
+    autoWinterCheckin: true,
+    autoCheckinIntervalMinutes: 30,
+    autoDailyCheckin: true,
+    autoDesktopSwitchCheckin: true,
+  },
   generation: { contextWindow: 200000, maxOutputTokens: 32768, defaultEffort: '', temperature: null, sendMaxTokens: true },
   images: { mode: 'auto', maxImages: 4, maxPerImageBytes: 4194304, maxTotalBytes: 12582912, pixelBudget: 8294400 },
   reasoning: { enabled: true, effortMap: {} },
@@ -58,9 +69,86 @@ const DEFAULTS = {
   pacing: { enabled: false, minIntervalMs: 0 },
   proxy: { url: '' },
   panel: { showQuotaPill: true, quotaRefreshMinutes: 10, lowPointsThreshold: 100, showModelLocks: false },
-  catalog: { ttlMs: 300000, includeHidden: true, disabledModels: [] },
+  catalog: { ttlMs: 300000, includeHidden: true, disabledModels: [], contextWindowOverride: 0, modelContextWindows: {} },
   debug: { logRequests: false, logStreamErrors: true },
 };
+
+/** 面板局部样式：仅使用宿主主题变量，深浅色自动适配。 */
+const PANEL_CSS = `
+.rc-wrap, .rc-scope { --rc-line: var(--dsw-alias-border-l2, rgba(128,128,128,.2)); --rc-line-soft: var(--dsw-alias-border-l1, rgba(128,128,128,.12));
+  --rc-text: var(--dsw-alias-label-primary); --rc-muted: var(--dsw-alias-label-secondary); --rc-faint: var(--dsw-alias-label-tertiary);
+  --rc-surface: var(--dsw-alias-bg-layer-1, transparent); --rc-subtle: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.08));
+  --rc-ok: var(--dsw-alias-state-success-primary, #16a34a); --rc-warn: var(--dsw-alias-state-warn-primary, #d97706); --rc-err: var(--dsw-alias-state-error-primary, #dc2626); }
+.rc-card { border: 0.5px solid var(--rc-line); border-radius: 8px; background: var(--rc-surface); padding: 12px 14px; }
+.rc-card-tint { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #2563eb) 24%, var(--rc-line)); }
+.rc-list-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 8px; margin-top: 4px; }
+.rc-title { font-size: 14px; font-weight: 600; color: var(--rc-text); line-height: 20px; }
+.rc-sub { font-size: 12px; color: var(--rc-faint); line-height: 18px; }
+.rc-batch-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin: 8px 0; }
+.rc-batch-left, .rc-batch-right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.rc-table { border: 0.5px solid var(--rc-line); border-radius: 8px; overflow: hidden; background: var(--rc-surface); }
+.rc-row { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "id pts" "state actions";
+  column-gap: 12px; row-gap: 3px; align-items: center; padding: 9px 12px; border-top: 0.5px solid var(--rc-line-soft); font-size: 13px; line-height: 20px; color: var(--rc-muted); }
+.rc-row:first-child { border-top: 0; }
+.rc-row > .rc-cell:nth-child(1) { grid-area: id; }
+.rc-row > .rc-cell:nth-child(2) { grid-area: pts; text-align: right; align-items: flex-end; flex-direction: row; gap: 8px; align-items: baseline; }
+.rc-row > .rc-cell:nth-child(3) { grid-area: state; }
+.rc-row > .rc-row-actions { grid-area: actions; }
+.rc-row-selected { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #2563eb) 5%, transparent); }
+.rc-row-disabled { opacity: .62; }
+.rc-cell { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rc-id-line { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.rc-name { font-weight: 600; color: var(--rc-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.rc-phone { font-family: var(--ds-font-family-code, ui-monospace, monospace); font-size: 12px; color: var(--rc-muted); font-variant-numeric: tabular-nums; }
+.rc-faint { font-size: 12px; color: var(--rc-faint); }
+.rc-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; display: inline-block; background: var(--rc-faint); }
+.rc-dot-ok { background: var(--rc-ok); }
+.rc-dot-warn { background: var(--rc-warn); }
+.rc-dot-err { background: var(--rc-err); }
+.rc-pencil { appearance: none; border: 0.5px solid transparent; background: transparent; color: var(--rc-faint); width: 20px; height: 20px;
+  border-radius: 4px; padding: 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.rc-pencil:hover { background: var(--rc-subtle); color: var(--rc-text); }
+.rc-pts { font-size: 14px; font-weight: 600; color: var(--rc-text); font-variant-numeric: tabular-nums; }
+.rc-stamps { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; font-size: 12px; line-height: 18px; }
+.rc-ok-text { color: var(--rc-ok); }
+.rc-warn-text { color: var(--rc-warn); }
+.rc-err-text { color: var(--rc-err); }
+.rc-row-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 3px; max-width: 200px; }
+.rc-model-select { width: auto; min-width: 136px; max-width: 152px; flex: 0 0 auto; }
+.rc-model-select--ctx { min-width: 108px; max-width: 128px; }
+.dp2-model-row-actions { flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 640px) {
+  .rc-model-select, .rc-model-select--ctx { flex: 1 1 auto; max-width: none; min-width: 130px; }
+  .dp2-model-row { flex-wrap: wrap; }
+}
+.rc-wrap input[type="checkbox"] { accent-color: var(--dsw-alias-brand-primary, #2563eb); cursor: pointer; margin: 0; }
+.rc-legend { display: flex; justify-content: space-between; font-size: 11px; color: var(--rc-faint); padding: 4px 12px; border: 0.5px solid var(--rc-line); border-bottom: 0; border-radius: 8px 8px 0 0; background: var(--rc-subtle); }
+.rc-table.rc-table-attached { border-top-left-radius: 0; border-top-right-radius: 0; }
+.rc-bottom-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px;
+  padding: 10px 12px; border: 0.5px dashed var(--rc-line); border-radius: 8px; }
+.rc-checkin-grid { border: 0.5px solid var(--rc-line); border-radius: 8px; overflow: hidden; background: var(--rc-surface); }
+.rc-checkin-head, .rc-checkin-row { display: grid; grid-template-columns: minmax(145px, 1fr) minmax(200px, 1.5fr) auto; column-gap: 10px; align-items: center; padding: 9px 12px; }
+.rc-checkin-head { background: var(--rc-subtle); font-weight: 600; color: var(--rc-muted); font-size: 12px; }
+.rc-checkin-row { border-top: 0.5px solid var(--rc-line-soft); font-size: 12px; line-height: 18px; }
+.rc-modal-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+`;
+
+function RcStyles() {
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const id = 'dsh-raccoon-panel-styles';
+    let el = document.getElementById(id);
+    if (!el) {
+      el = document.createElement('style');
+      el.id = id;
+      document.head.appendChild(el);
+    }
+    if (el.textContent !== PANEL_CSS) el.textContent = PANEL_CSS;
+    return undefined;
+  }, []);
+  return <style>{PANEL_CSS}</style>;
+}
 
 /** 反代挂子路径时（如 /dsh/）也要命中插件路由。 */
 export function resolveRequestUrl(logical, base = globalThis.document?.baseURI) {
@@ -97,8 +185,7 @@ function errText(error) {
 
 function formatPoints(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
-  if (Math.abs(value) >= 10000) return `${(value / 1000).toFixed(1)}k`;
-  return String(Math.round(value));
+  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 }).format(Math.round(value));
 }
 
 function formatTimeAgo(ms) {
@@ -106,25 +193,59 @@ function formatTimeAgo(ms) {
   const diff = Date.now() - ms;
   if (diff < 60000) return '刚刚';
   if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
-  return `${Math.floor(diff / 3600000)} 小时前`;
+  if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`;
+  return `${Math.floor(diff / 86400000)} 天前`;
 }
 
 function formatDuration(seconds) {
   if (!seconds || seconds <= 0) return '已过期';
-  if (seconds > 86400) return `${Math.floor(seconds / 86400)} 天后`;
-  if (seconds > 3600) return `${Math.floor(seconds / 3600)} 小时后`;
-  return `${Math.max(1, Math.floor(seconds / 60))} 分钟后`;
+  if (seconds > 86400) return `${Math.floor(seconds / 86400)} 天后到期`;
+  if (seconds > 3600) return `${Math.floor(seconds / 3600)} 小时后到期`;
+  return `${Math.max(1, Math.floor(seconds / 60))} 分钟后到期`;
+}
+
+function needsRelogin(account) {
+  if (!account || account.disabled) return false;
+  if (account.expiresInSec <= 0) return true;
+  return /重新登录|登录已失效|令牌已过期|token.*invalid|sign.?in/i.test(String(account.lastError || account.lastAliveMessage || ''));
 }
 
 function accountStatus(account) {
-  if (account.disabled) return { tone: 'idle', label: '已停用' };
-  if (account.lastError) return { tone: 'error', label: '异常' };
-  if (account.expiresInSec <= 0) return { tone: 'warn', label: '需重新登录' };
-  if (!account.hasRefreshToken) return { tone: 'warn', label: '无法自动续期' };
-  return { tone: 'ok', label: '可用' };
+  if (account.disabled) return { tone: 'default', label: '已停用', dot: 'idle' };
+  if (needsRelogin(account)) return { tone: 'error', label: '需重新登录', dot: 'err' };
+  if (account.lastError) return { tone: 'error', label: '异常', dot: 'err' };
+  if (!account.hasRefreshToken) return { tone: 'ok', label: '可用', dot: 'ok' };
+  return { tone: 'ok', label: '可用', dot: 'ok' };
 }
 
-/** 网关状态（面板与胶囊共用同一套逻辑）。 */
+/** 保活能力区分：有 refresh_token 的账号可被进程内保活无限续期；IAM/扫码令牌无 refresh_token，仅约 30 天有效。 */
+function keepAliveCapability(account) {
+  if (account.hasRefreshToken) {
+    return {
+      renewable: true,
+      label: '可持久保活',
+      tone: 'ok',
+      hint: '带 refresh_token：插件进程常驻期间可自动刷新令牌、长期保活，不受 30 天硬过期限制',
+    };
+  }
+  return {
+    renewable: false,
+    label: '仅 30 天有效',
+    tone: 'warn',
+    hint: '无 refresh_token（IAM/扫码令牌）：保活只能验活不能续期，约 30 天到期后必须重新登录',
+  };
+}
+
+/** 账号的唯一识别标签：优先备注 + 手机号，其次是昵称。 */
+function accountIdentityLabel(account) {
+  if (!account) return '未知账号';
+  const base = account.name || account.uid || account.id;
+  if (account.remark && account.phone) return `${account.remark} · ${account.phone}`;
+  if (account.remark) return `${account.remark}（${base}）`;
+  if (account.phone) return `${base} · ${account.phone}`;
+  return base;
+}
+
 function useGatewayState({ auto = true } = {}) {
   const [state, setState] = useState(null);
   const [error, setError] = useState('');
@@ -136,9 +257,7 @@ function useGatewayState({ auto = true } = {}) {
     inFlight.current = true;
     setLoading(true);
     try {
-      const payload = force
-        ? await api('/refresh', { method: 'POST' })
-        : await api(`/state${force ? '?quota=1' : ''}`);
+      const payload = force ? await api('/refresh', { method: 'POST' }) : await api('/state');
       setState(payload);
       setError('');
       return payload;
@@ -162,350 +281,598 @@ function useGatewayState({ auto = true } = {}) {
   return { state, error, loading, reload: load };
 }
 
-/** 微信扫码登录：向宿主要二维码，用 qrcode 渲染成图，轮询直到成功。 */
-function QrSection({ onLoggedIn }) {
-  const [session, setSession] = useState(null);
-  const [image, setImage] = useState('');
-  const [status, setStatus] = useState('');
+/** 统一登录弹窗：浏览器授权（含手动贴 code）/ 微信扫码 / 导入凭据，只有这一个登录入口。 */
+function AddAccountModal({ open, onClose, onDone, initialTab = 'browser' }) {
+  const [mode, setMode] = useState(initialTab);
   const [busy, setBusy] = useState(false);
-  const timer = useRef(null);
+  const [notice, setNotice] = useState(null);
 
-  const stop = () => { if (timer.current !== null) { clearInterval(timer.current); timer.current = null; } };
-  useEffect(() => stop, []);
+  // 浏览器授权状态
+  const [session, setSession] = useState(null);
+  const [loginStatus, setLoginStatus] = useState('');
+  const [manualCode, setManualCode] = useState('');
+  const pollTimer = useRef(null);
+  // 扫码状态
+  const [qr, setQr] = useState(null);
+  const [qrImage, setQrImage] = useState('');
+  const [qrStatus, setQrStatus] = useState('');
+  const qrTimer = useRef(null);
+  // 导入状态
+  const [importText, setImportText] = useState('');
 
-  const refreshImage = useCallback(async (content) => {
-    try {
-      const url = await QRCode.toDataURL(content, { margin: 1, width: 220, errorCorrectionLevel: 'M' });
-      setImage(url);
-    } catch (error) {
-      setStatus(`生成二维码失败：${errText(error)}`);
-    }
+  const stopAll = useCallback(() => {
+    if (pollTimer.current !== null) { clearInterval(pollTimer.current); pollTimer.current = null; }
+    if (qrTimer.current !== null) { clearInterval(qrTimer.current); qrTimer.current = null; }
   }, []);
 
-  const start = useCallback(async () => {
-    setBusy(true);
-    setStatus('');
-    try {
-      const out = await api('/login/qr/start', { method: 'POST' });
-      setSession(out);
-      await refreshImage(out.content);
-      setStatus('用微信扫一扫，在小程序里确认登录');
-      stop();
-      timer.current = setInterval(async () => {
-        try {
-          const poll = await api(`/login/qr/poll?sessionId=${encodeURIComponent(out.sessionId)}`);
-          if (poll.status === 'success') {
-            stop();
-            setStatus('登录成功');
-            setSession(null);
-            await onLoggedIn?.();
-          } else if (poll.status === 'expired' || poll.status === 'error' || poll.status === 'unknown') {
-            stop();
-            setStatus(`扫码失败：${poll.message || poll.status}`);
-            setSession(null);
-          } else if (poll.message) {
-            setStatus(poll.message);
-          }
-        } catch (error) {
-          stop();
-          setStatus(`扫码失败：${errText(error)}`);
-        }
-      }, out.pollIntervalMs ?? 2000);
-      timer.current.unref?.();
-    } catch (error) {
-      setStatus(`获取二维码失败：${errText(error)}`);
-    } finally {
-      setBusy(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!qr) return undefined;
+    const t = setInterval(() => setNowTick(Date.now()), 5000);
+    t.unref?.();
+    return () => clearInterval(t);
+  }, [qr]);
+
+  const resetFormState = useCallback(() => {
+    setNotice(null);
+    setSession(null);
+    setLoginStatus('');
+    setQr(null);
+    setQrImage('');
+    setQrStatus('');
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      setMode(initialTab);
+      resetFormState();
+    } else {
+      stopAll();
+      if (session !== null) {
+        void api('/login/cancel', { method: 'POST', body: { sessionId: session.sessionId } }).catch(() => null);
+      }
     }
-  }, [onLoggedIn, refreshImage]);
+    return stopAll;
+  }, [open, initialTab, stopAll, resetFormState]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  return (
-    <SettingsGroup title="微信扫码登录">
-      <SettingsRow
-        title="扫码登录"
-        sub
-        description="向官方要一张服务端签发的二维码，用微信扫并在小程序里确认；大概率拿不到 refresh token，过期需重扫。"
-        control={(
-          <Button size="sm" variant="subtle" loading={busy} onClick={() => { void start(); }}>
-            {session ? '换个二维码' : '获取二维码'}
-          </Button>
-        )}
-      />
-      {session ? (
-        <SettingsRow
-          title="二维码"
-          layout="block"
-          sub
-          description={`${Math.max(0, Math.round((session.expiresAt - Date.now()) / 1000))} 秒内有效`}
-          control={image === '' ? <Text size="sm" tone="muted">正在生成…</Text> : <img src={image} width={220} height={220} alt="微信扫码" />}
-        />
-      ) : null}
-      {status !== '' ? <Notice kind={status.includes('成功') ? 'ok' : status.includes('失败') ? 'error' : 'info'} title={status} /> : null}
-    </SettingsGroup>
-  );
-}
-
-/** 登录面板：浏览器授权 + 手动贴 code 两条路。 */
-function LoginSection({ state, onLoggedIn }) {
-  const [session, setSession] = useState(null);
-  const [status, setStatus] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [manualCode, setManualCode] = useState('');
-  const [manualError, setManualError] = useState('');
-  const pollTimer = useRef(null);
-
-  const stopPolling = () => {
-    if (pollTimer.current !== null) {
-      clearInterval(pollTimer.current);
-      pollTimer.current = null;
+  const closeModal = useCallback(() => {
+    stopAll();
+    if (session !== null) {
+      void api('/login/cancel', { method: 'POST', body: { sessionId: session.sessionId } }).catch(() => null);
     }
-  };
+    resetFormState();
+    onClose();
+  }, [onClose, session, stopAll, resetFormState]);
 
-  useEffect(() => stopPolling, []);
+  const handleSuccess = useCallback(async (account, prefixMsg = '登录成功') => {
+    const label = account ? `${account.name || ''}${account.phone ? `（${account.phone}）` : ''}` : '';
+    setNotice({ kind: 'ok', text: `${prefixMsg}：${label}，已加入/更新到账号列表` });
+    await onDone?.();
+  }, [onDone]);
 
-  const startLogin = useCallback(async () => {
+  const startBrowserLogin = useCallback(async () => {
     setBusy(true);
-    setStatus('');
-    setManualError('');
+    setNotice(null);
+    setLoginStatus('正在获取官方授权链接…');
     try {
       const out = await api('/login/start', { method: 'POST' });
       setSession(out);
-      setStatus('等待浏览器授权…');
-      stopPolling();
+      setLoginStatus('等待浏览器授权完成…');
+      stopAll();
       pollTimer.current = setInterval(async () => {
         try {
           const poll = await api(`/login/poll?sessionId=${encodeURIComponent(out.sessionId)}`);
           if (poll.status === 'success') {
-            stopPolling();
-            setStatus('登录成功');
+            stopAll();
             setSession(null);
-            await onLoggedIn?.();
-          } else if (poll.status === 'error' || poll.status === 'expired' || poll.status === 'unknown') {
-            stopPolling();
-            setStatus(`登录失败：${poll.message || poll.status}`);
+            setLoginStatus('');
+            await handleSuccess(poll.account, '授权登录成功');
+          } else if (['error', 'expired', 'unknown'].includes(poll.status)) {
+            stopAll();
             setSession(null);
+            setLoginStatus('');
+            setNotice({ kind: 'error', text: `授权登录失败：${poll.message || poll.status}` });
           }
-        } catch (error) {
-          stopPolling();
-          setStatus(`登录失败：${errText(error)}`);
+        } catch (e) {
+          stopAll();
+          setSession(null);
+          setNotice({ kind: 'error', text: `查询登录结果失败：${errText(e)}` });
         }
       }, 2000);
       pollTimer.current.unref?.();
-    } catch (error) {
-      setStatus(`发起登录失败：${errText(error)}`);
+    } catch (e) {
+      setNotice({ kind: 'error', text: `发起授权失败：${errText(e)}` });
     } finally {
       setBusy(false);
     }
-  }, [onLoggedIn]);
+  }, [handleSuccess, stopAll]);
 
   const submitManual = useCallback(async () => {
-    setManualError('');
+    if (!manualCode.trim()) return;
     setBusy(true);
+    setNotice(null);
     try {
-      await api('/login/code', { method: 'POST', body: { code: manualCode } });
-      setStatus('登录成功');
+      const out = await api('/login/code', { method: 'POST', body: { code: manualCode.trim() } });
+      if (out.status !== 'success') throw new Error(out.message || '授权码校验未通过');
       setManualCode('');
-      await onLoggedIn?.();
-    } catch (error) {
-      setManualError(errText(error));
+      await handleSuccess(out.account, '授权码登录成功');
+    } catch (e) {
+      setNotice({ kind: 'error', text: `授权码登录失败：${errText(e)}` });
     } finally {
       setBusy(false);
     }
-  }, [manualCode, onLoggedIn]);
+  }, [manualCode, handleSuccess]);
 
-  const cancelLogin = useCallback(async () => {
-    if (session !== null) {
-      await api('/login/cancel', { method: 'POST', body: { sessionId: session.sessionId } }).catch(() => null);
+  const startQr = useCallback(async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const out = await api('/login/qr/start', { method: 'POST' });
+      setQr(out);
+      setQrImage(await QRCode.toDataURL(out.content, { margin: 1, width: 200, errorCorrectionLevel: 'M' }));
+      setQrStatus('用微信扫一扫，在小程序里确认登录');
+      stopAll();
+      qrTimer.current = setInterval(async () => {
+        try {
+          const poll = await api(`/login/qr/poll?sessionId=${encodeURIComponent(out.sessionId)}`);
+          if (poll.status === 'success') {
+            stopAll();
+            setQr(null);
+            setQrStatus('');
+            await handleSuccess(poll.account, '扫码登录成功');
+          } else if (poll.status === 'expired' || poll.status === 'error' || poll.status === 'unknown') {
+            stopAll();
+            setQr(null);
+            setQrStatus('');
+            setNotice({ kind: 'error', text: `扫码未完成：${poll.message || poll.status}` });
+          } else if (poll.message) {
+            setQrStatus(poll.message);
+          }
+        } catch (e) {
+          stopAll();
+          setQrStatus('');
+          setNotice({ kind: 'error', text: `扫码轮询失败：${errText(e)}` });
+        }
+      }, out.pollIntervalMs ?? 2000);
+      qrTimer.current.unref?.();
+    } catch (e) {
+      setNotice({ kind: 'error', text: `获取二维码失败：${errText(e)}` });
+    } finally {
+      setBusy(false);
     }
-    stopPolling();
-    setSession(null);
-    setStatus('已取消');
-  }, [session]);
+  }, [handleSuccess, stopAll]);
+
+  const submitImport = useCallback(async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const out = await api('/accounts/import', { method: 'POST', body: { text: importText } });
+      const ok = out.imported?.length ?? 0;
+      const failed = out.failed ?? [];
+      // 刚导入的账号顺手拉一次手机号，保证立即能看到手机号
+      await api('/accounts/sync-info', { method: 'POST', body: { onlyMissing: true } }).catch(() => null);
+      await onDone?.();
+      if (ok > 0) {
+        setImportText('');
+        setNotice({ kind: failed.length > 0 ? 'warn' : 'ok', text: `成功导入 ${ok} 个账号${failed.length ? `；失败 ${failed.length} 个：${failed.map((f) => f.message).join('；')}` : ''}` });
+      } else {
+        setNotice({ kind: 'error', text: `导入失败：${failed.map((f) => f.message).join('；') || '没有可导入的账号'}` });
+      }
+    } catch (e) {
+      setNotice({ kind: 'error', text: `导入失败：${errText(e)}` });
+    } finally {
+      setBusy(false);
+    }
+  }, [importText, onDone]);
 
   return (
-    <SettingsGroup title="登录小浣熊账号">
-      <SettingsRow
-        title="浏览器授权登录"
-        sub
-        description="点开始登录后会打开官方授权页；登录完成后浏览器会跳回本机端口，插件自动保存账号。"
-        control={(
-          <Button size="sm" variant="primary" loading={busy} onClick={() => { void startLogin(); }}>
-            {state?.hasAccounts ? '添加另一个账号' : '开始登录'}
-          </Button>
-        )}
-      />
-
-      {session !== null ? (
-        <SettingsRow
-          title="授权地址"
-          sub
-          layout="block"
-          description={`回调：${session.redirect}（本机端口 ${session.port}，${Math.round((session.expiresAt - Date.now()) / 60000)} 分钟内有效）`}
-          control={(
-            <Stack gap="0.4rem">
-              <Text mono size="sm" wrap="anywhere">{session.authorizeUrl}</Text>
-              <Row gap="0.4rem" wrap>
-                <Button size="sm" variant="subtle" onClick={() => globalThis.open?.(session.authorizeUrl, '_blank', 'noopener')}>
-                  打开授权页
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => { void navigator.clipboard?.writeText(session.authorizeUrl).catch(() => null); }}
-                >
-                  复制链接
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => { void cancelLogin(); }}>取消</Button>
-              </Row>
-            </Stack>
-          )}
+    <Modal
+      open={open}
+      onOpenChange={(next) => { if (!next) closeModal(); }}
+      title="添加账号"
+      size="md"
+      footer={(
+        <Row between wrap gap="0.5rem">
+          <Text size="xs" tone="muted">同一个手机号/UID 重复登录会自动覆盖旧凭据，不会重复建号</Text>
+          <Button size="sm" variant="subtle" onClick={closeModal}>关闭</Button>
+        </Row>
+      )}
+    >
+      <Stack gap="0.8rem" className="rc-scope">
+        <SegmentedControl
+          ariaLabel="添加账号方式"
+          value={mode}
+          options={[
+            { value: 'browser', label: '浏览器授权' },
+            { value: 'qr', label: '微信扫码' },
+            { value: 'import', label: '导入凭据 JSON' },
+          ]}
+          onChange={(next) => { stopAll(); setSession(null); setQr(null); setNotice(null); setMode(next); }}
         />
-      ) : null}
 
-      {status !== '' ? <Notice kind={status.includes('成功') ? 'ok' : status.includes('失败') ? 'error' : 'info'} title={status} /> : null}
-
-      <SettingsRow
-        title="手动粘贴授权码"
-        sub
-        layout="block"
-        description="DSH 跑在服务器、浏览器在另一台机器时用这条：授权后从跳转地址里复制 code（或整段 URL）贴进来。"
-        control={(
-          <Stack gap="0.4rem">
-            <Textarea
-              rows={2}
-              value={manualCode}
-              spellCheck={false}
-              placeholder="粘贴 code 或完整回调地址"
-              onChange={(event) => setManualCode(event.target.value)}
-            />
-            <Row gap="0.4rem">
-              <Button size="sm" variant="subtle" loading={busy} disabled={manualCode.trim() === ''} onClick={() => { void submitManual(); }}>
-                提交授权码
+        {mode === 'browser' ? (
+          <Stack gap="0.7rem">
+            <Text size="sm" tone="muted">打开官方授权页，用手机号或微信登录；完成后浏览器跳回插件，自动回显手机号。</Text>
+            <Row gap="0.5rem" wrap>
+              <Button size="sm" variant="primary" loading={busy} onClick={() => { void startBrowserLogin(); }}>
+                {session ? '重新发起授权' : '开始浏览器授权'}
               </Button>
+              {session ? (
+                <>
+                  <Button size="sm" variant="subtle" onClick={() => globalThis.open?.(session.authorizeUrl, '_blank', 'noopener')}>手动打开授权页</Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      void api('/login/cancel', { method: 'POST', body: { sessionId: session.sessionId } }).catch(() => null);
+                      stopAll(); setSession(null); setLoginStatus('已取消本次授权');
+                    }}
+                  >取消</Button>
+                </>
+              ) : null}
             </Row>
-            {manualError !== '' ? <Text size="sm" tone="error">{manualError}</Text> : null}
+            {loginStatus !== '' ? <Notice kind="info" title={loginStatus} /> : null}
+            {session ? <Text mono size="xs" wrap="anywhere">{session.authorizeUrl}</Text> : null}
+            <SettingsGroup title="授权页打不开时：手动粘贴授权码">
+              <Stack gap="0.4rem">
+                <Textarea rows={2} value={manualCode} spellCheck={false} placeholder="粘贴回调 URL 或其中的 code" onChange={(e) => setManualCode(e.target.value)} />
+                <Row>
+                  <Button size="sm" variant="subtle" disabled={!manualCode.trim()} loading={busy} onClick={() => { void submitManual(); }}>提交授权码</Button>
+                </Row>
+              </Stack>
+            </SettingsGroup>
           </Stack>
-        )}
-      />
-    </SettingsGroup>
+        ) : null}
+
+        {mode === 'qr' ? (
+          <Stack gap="0.6rem" align="start">
+            <Text size="sm" tone="muted">微信扫码登录通常只签发短期令牌（无 refresh token），过期后需要重新扫码，界面会明确标出「需重新登录」。</Text>
+            <Button size="sm" variant="primary" loading={busy} onClick={() => { void startQr(); }}>
+              {qr ? '换个二维码' : '获取微信二维码'}
+            </Button>
+            {qr ? (
+              <Row gap="0.8rem" align="center" wrap>
+                {qrImage ? <img src={qrImage} width={180} height={180} alt="微信登录二维码" /> : null}
+                <Stack gap="0.3rem">
+                  <Text size="sm">{qrStatus}</Text>
+                  <Text size="xs" tone="muted">{Math.max(0, Math.round((qr.expiresAt - nowTick) / 1000))} 秒内有效</Text>
+                </Stack>
+              </Row>
+            ) : null}
+          </Stack>
+        ) : null}
+
+        {mode === 'import' ? (
+          <Stack gap="0.5rem">
+            <Text size="sm" tone="muted">支持本插件导出格式、platform-accounts（含 IAM 令牌）或单个 {"{ \"access_token\": \"...\" }"}。导入后自动补取手机号。</Text>
+            <Textarea rows={6} value={importText} spellCheck={false} placeholder='[{"credential":{"access_token":"..."}}]' onChange={(e) => setImportText(e.target.value)} />
+            <Row>
+              <Button size="sm" variant="primary" loading={busy} disabled={importText.trim() === ''} onClick={() => { void submitImport(); }}>导入账号</Button>
+            </Row>
+          </Stack>
+        ) : null}
+
+        {notice ? <Notice kind={notice.kind} title={notice.text} /> : null}
+      </Stack>
+    </Modal>
   );
 }
 
-function AccountCard({ account, busy, onAction, state }) {
-  const status = accountStatus(account);
-  const balance = account.quota?.balance;
-  const packages = account.quota?.packages ?? [];
+function RemarkModal({ account, onClose, onSaved }) {
+  const [draft, setDraft] = useState(account?.remark || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => { setDraft(account?.remark || ''); setError(''); }, [account]);
+  if (!account) return null;
+
+  const save = async (value) => {
+    setBusy(true);
+    setError('');
+    try {
+      const trimmed = String(value ?? '').trim();
+      await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action: 'remark', remark: trimmed } });
+      await onSaved?.();
+      onClose();
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <Card as="section">
-      <Stack gap="0.55rem">
-        <Row between wrap align="center">
-          <Row gap="0.5rem" align="center" wrap>
-            <Text weight="semibold" truncate>{account.name || account.uid || account.id}</Text>
-            <Tag tone={status.tone}>{status.label}</Tag>
-            {account.orgCode ? <Tag>企业 {account.orgCode}</Tag> : null}
-            {state?.pool?.selectedId === account.id ? <Tag tone="brand">当前选用</Tag> : null}
-            {account.iam ? <Tag tone="warn">IAM</Tag> : null}
+    <Modal
+      open={Boolean(account)}
+      onOpenChange={(open) => { if (!open) onClose(); }}
+      title={`备注 · ${account.name || account.uid}`}
+      size="sm"
+      footer={(
+        <Row between gap="0.5rem">
+          <Button size="sm" variant="ghost" disabled={busy || !account.remark} onClick={() => { void save(''); }}>清除备注</Button>
+          <Row gap="0.5rem">
+            <Button size="sm" variant="subtle" disabled={busy} onClick={onClose}>取消</Button>
+            <Button size="sm" variant="primary" loading={busy} onClick={() => { void save(draft.trim()); }}>保存</Button>
           </Row>
-          <Text size="xs" mono truncate>{account.uid || account.id}</Text>
         </Row>
-
-        <QuotaProgressBar
-          label="可用积分"
-          valueText={balance === null || balance === undefined ? '未查询' : formatPoints(balance)}
-          percent={null}
-          tone={typeof balance === 'number' && balance <= 100 ? 'warn' : 'ok'}
-          subtitle={`单位 points · 令牌${formatDuration(account.expiresInSec)}到期${account.lastError ? ` · ${account.lastError}` : ''}`}
+      )}
+    >
+      <Stack gap="0.5rem">
+        <Text size="sm" tone="muted">手机号：{account.phone || '未获取到'}（备注用来标记是谁的号，比如「我的大号」「同事B」）</Text>
+        <TextInput
+          value={draft}
+          maxLength={60}
+          placeholder="填写便于识别的备注，最多 60 字"
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !busy) { e.preventDefault(); void save(draft.trim()); } }}
         />
+        {error ? <Text size="sm" tone="error">{error}</Text> : null}
+      </Stack>
+    </Modal>
+  );
+}
 
-        {packages.length > 0 ? (
-          <Grid gap="0.4rem" minColumn="7rem">
-            {packages.map((item) => (
-              <KeyValueRow key={item.name} label={item.name} value={formatPoints(item.total)} />
-            ))}
-          </Grid>
-        ) : null}
+function AccountDetailModal({ account, state, onClose, onAction, busyAction, onRefreshPhone, phoneBusy }) {
+  const [bills, setBills] = useState(null);
+  const [billsError, setBillsError] = useState('');
+  const [exportInfo, setExportInfo] = useState('');
+  if (!account) return null;
+  const status = accountStatus(account);
+  const packages = account.quota?.packages ?? [];
 
-        <Row gap="0.5rem" wrap align="center">
-          <Switch
-            checked={account.inPool !== false}
-            onChange={(next) => onAction(account, next ? 'in-pool' : 'out-pool')}
-            aria-label="参与账号池"
-          />
-          <Text size="sm" tone="muted">参与账号池</Text>
-          {account.source ? <Tag tone="default">{account.source}</Tag> : null}
+  const loadBills = async () => {
+    setBillsError('');
+    try {
+      const out = await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action: 'bills' } });
+      setBills(out.bills ?? []);
+    } catch (e) {
+      setBillsError(errText(e));
+    }
+  };
+
+  const exportOne = async () => {
+    setBillsError('');
+    setExportInfo('');
+    try {
+      const out = await api('/accounts/export', { method: 'POST', body: { ids: [account.id] } });
+      setExportInfo(out.path || '已导出');
+    } catch (e) {
+      setBillsError(`导出失败：${errText(e)}`);
+    }
+  };
+
+  return (
+    <Modal
+      open={Boolean(account)}
+      onOpenChange={(open) => { if (!open) onClose(); }}
+      title={accountIdentityLabel(account)}
+      size="md"
+      footer={(
+        <Row between wrap gap="0.5rem">
+          <Button size="sm" variant="subtle" onClick={() => { void loadBills(); }}>查看最近账单</Button>
+          <Row gap="0.5rem">
+            <Button size="sm" variant="subtle" loading={phoneBusy} onClick={() => { void onRefreshPhone(account); }}>同步手机号/昵称</Button>
+            <Button size="sm" variant="primary" onClick={onClose}>完成</Button>
+          </Row>
         </Row>
+      )}
+    >
+      <Stack gap="0.8rem" className="rc-scope">
+        <Stack gap="0.35rem">
+          <Row gap="0.4rem" wrap align="center">
+            <Tag tone={status.tone}>{status.label}</Tag>
+            <Tag tone={keepAliveCapability(account).tone}>{keepAliveCapability(account).label}</Tag>
+            <Tag>{account.source}</Tag>
+            {account.orgCode ? <Tag tone="brand">企业 {account.orgCode}</Tag> : null}
+          </Row>
+          <KeyValueRow label="手机号" value={account.phone || '上游未返回（可填备注识别）'} />
+          <KeyValueRow label="昵称 / UID" value={`${account.name || '—'} / ${account.uid || account.id}`} />
+          {account.remark ? <KeyValueRow label="备注" value={account.remark} /> : null}
+          <KeyValueRow label="令牌有效期" value={`${formatDuration(account.expiresInSec)}（${keepAliveCapability(account).label}）`} />
+          <Text size="xs" tone={keepAliveCapability(account).renewable ? 'muted' : 'warn'}>{keepAliveCapability(account).hint}</Text>
+          {account.lastError ? <Notice kind="error" title={account.lastError} /> : null}
+        </Stack>
 
-        {account.lastProbe ? (
-          <Text size="xs" tone={account.lastProbe.outcome === 'ok' ? 'muted' : 'warn'}>
-            测试：{account.lastProbe.outcome === 'ok' ? `可用（${account.lastProbe.latencyMs ?? 0}ms）` : `${account.lastProbe.outcome} · ${account.lastProbe.message}`}
-          </Text>
-        ) : null}
+        <Stack gap="0.4rem">
+          <Text size="sm" weight="semibold">积分与权益</Text>
+          <KeyValueRow label="当前可用积分" value={formatPoints(account.quota?.balance)} />
+          {packages.map((item) => (
+            <KeyValueRow key={item.name} label={item.name} value={formatPoints(item.total)} />
+          ))}
+          {bills !== null ? (
+            bills.length > 0 ? (
+              <Stack gap="0.2rem">
+                {bills.slice(0, 6).map((b, idx) => (
+                  <KeyValueRow key={`${b.id}-${idx}`} label={b.event || b.type || '积分变动'} value={`${b.points > 0 ? '+' : ''}${b.points}`} />
+                ))}
+              </Stack>
+            ) : <Text size="xs" tone="muted">近期暂无账单记录</Text>
+          ) : null}
+          {billsError ? <Text size="xs" tone="error">{billsError}</Text> : null}
+          {exportInfo ? <Notice kind="ok" title={`已导出到本机文件：${exportInfo}`} /> : null}
+        </Stack>
 
-        <Text size="xs" tone={account.lastAliveOk ? 'muted' : 'warn'}>
-          保活：{account.lastAliveAt ? `${formatTimeAgo(account.lastAliveAt * 1000)}${account.lastAliveOk ? '（成功）' : `（失败：${account.lastAliveMessage || '未知'}）`}` : '尚未保活'}
-        </Text>
+        <Stack gap="0.4rem">
+          <Text size="sm" weight="semibold">该账号维护操作</Text>
+          <div className="rc-modal-actions">
+            <Button size="sm" variant="subtle" loading={busyAction === 'quota'} onClick={() => onAction(account, 'quota')}>查积分</Button>
+            <Button size="sm" variant="subtle" loading={busyAction === 'test'} onClick={() => onAction(account, 'test')}>测试对话</Button>
+            <Button size="sm" variant="subtle" disabled={state?.keepAlive?.autoKeepAlive === false} loading={busyAction === 'keepalive'} onClick={() => onAction(account, 'keepalive')}>立即保活</Button>
+            <Button size="sm" variant="subtle" disabled={state?.keepAlive?.autoKeepAlive === false} loading={busyAction === 'refresh'} onClick={() => onAction(account, 'refresh')}>刷新令牌</Button>
+            <Button size="sm" variant="ghost" loading={busyAction === 'mobile-grant'} onClick={() => onAction(account, 'mobile-grant')}>领移动端登录奖励</Button>
+            <Button size="sm" variant="ghost" loading={busyAction === 'models'} onClick={() => onAction(account, 'models')}>刷新模型目录</Button>
+            <Button size="sm" variant="ghost" onClick={() => { void exportOne(); }}>导出凭据</Button>
+          </div>
+        </Stack>
 
-        <Row gap="0.4rem" wrap>
-          <Button size="sm" variant="ghost" loading={busy === 'test'} onClick={() => onAction(account, 'test')}>测试</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'select'} onClick={() => onAction(account, 'select')}>设为当前选用</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'quota'} onClick={() => onAction(account, 'quota')}>查积分</Button>
-          <Button size="sm" variant="ghost" disabled={state?.keepAlive?.autoKeepAlive === false} loading={busy === 'keepalive'} onClick={() => onAction(account, 'keepalive')}>立即保活</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'checkin'} onClick={() => onAction(account, 'checkin')}>签到状态</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'bills'} onClick={() => onAction(account, 'bills')}>账单</Button>
-          <Button size="sm" variant="ghost" disabled={state?.keepAlive?.autoKeepAlive === false} loading={busy === 'refresh'} onClick={() => onAction(account, 'refresh')}>刷新令牌</Button>
-          <Button size="sm" variant="ghost" disabled={state?.keepAlive?.autoKeepAlive === false} loading={busy === 'heartbeat'} onClick={() => onAction(account, 'heartbeat')}>设备心跳</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'models'} onClick={() => onAction(account, 'models')}>刷新模型</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'mobile-grant'} onClick={() => onAction(account, 'mobile-grant')}>领移动端奖励</Button>
-          <Button size="sm" variant="ghost" loading={busy === 'toggle'} onClick={() => onAction(account, account.disabled ? 'enable' : 'disable')}>
-            {account.disabled ? '启用' : '停用'}
+        <Row between wrap gap="0.5rem">
+          <Button size="sm" variant="subtle" loading={busyAction === 'select'} onClick={() => { void Promise.resolve(onAction(account, 'select')).then(() => onClose()); }}>
+            固定用此账号（关闭自动选号）
           </Button>
-          <ConfirmButton
-            size="sm"
-            variant="danger"
-            label="删除"
-            confirmLabel="确认删除"
-            loading={busy === 'remove'}
-            onConfirm={() => onAction(account, 'remove')}
-          />
+          <Row gap="0.5rem">
+            <Button size="sm" variant="subtle" loading={busyAction === 'toggle'} onClick={() => onAction(account, account.disabled ? 'enable' : 'disable')}>
+              {account.disabled ? '启用此账号' : '停用此账号'}
+            </Button>
+            <ConfirmButton size="sm" variant="danger" label="删除账号" confirmLabel="确认删除" loading={busyAction === 'remove'} onConfirm={() => { void Promise.resolve(onAction(account, 'remove')).then(() => onClose()); }} />
+          </Row>
         </Row>
       </Stack>
-    </Card>
+    </Modal>
   );
 }
 
-function AccountsTab({ settings, state, error, loading, reload, busyAction, onAction, notice, onLoggedIn, onPool, onKeepAlive, onBatchCheckin, onAdoptDesktop, onExport, onImport }) {
+function PencilIcon() {
+  return (
+    <svg width={12} height={12} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M10.8 2.6l2.6 2.6-7.6 7.6-3.2.6.6-3.2 7.6-7.6zM9.6 3.8l2.6 2.6" stroke="currentColor" strokeWidth={1.4} strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function AccountIdentityCell({ account, overview, onTogglePool, onEditRemark }) {
+  const status = accountStatus(account);
+  const inPool = account.inPool !== false;
+  const title = account.remark || account.name || account.uid || account.id;
+  const calendar = overview?.calendar;
+  void calendar;
+  return (
+    <div className="rc-cell">
+      <div className="rc-id-line">
+        <input
+          type="checkbox"
+          checked={inPool}
+          aria-label={`勾选 ${accountIdentityLabel(account)} 参与账号池`}
+          onChange={(event) => onTogglePool(account, event.target.checked)}
+        />
+        <span className={`rc-dot ${status.dot === 'ok' ? 'rc-dot-ok' : status.dot === 'warn' ? 'rc-dot-warn' : status.dot === 'err' ? 'rc-dot-err' : ''}`} title={status.label} />
+        <span className="rc-name" title={account.name}>{title}</span>
+        <button type="button" className="rc-pencil" title="编辑备注" aria-label={`编辑备注 ${title}`} onClick={() => onEditRemark(account)}>
+          <PencilIcon />
+        </button>
+      </div>
+      <div className="rc-id-line">
+        {account.phone
+          ? <span className="rc-phone">{account.phone}</span>
+          : <span className="rc-faint">未获取手机号</span>}
+        {account.remark && account.name ? <span className="rc-faint">· {account.name}</span> : null}
+        {needsRelogin(account) ? <Tag tone="error">需重新登录</Tag> : account.disabled ? <Tag tone="default">已停用</Tag> : null}
+      </div>
+    </div>
+  );
+}
+
+function AccountsTab({
+  settings, state, error, loading, reload, busyMap, onAccountAction, onBatchRun, onTogglePool, onPool, onKeepAlive,
+  notice, setNotice, setBusyMap, overviewMap, onRefreshOverview, overviewLoading,
+}) {
   const accounts = state?.accounts ?? [];
   const totals = state?.totals ?? { points: 0, accounts: 0, usable: 0 };
   const autoKeepAlive = settings.value.accounts?.autoKeepAlive !== false;
-  const [importOpen, setImportOpen] = useState(false);
-  const [importText, setImportText] = useState('');
-  const [importResult, setImportResult] = useState('');
+  const poolEnabled = state?.pool?.poolEnabled !== false;
+  const [addOpen, setAddOpen] = useState(false);
+  const [addTab, setAddTab] = useState('browser');
+  const [detailId, setDetailId] = useState('');
+  const [remarkId, setRemarkId] = useState('');
+  const [phoneBusyId, setPhoneBusyId] = useState('');
+  // 与 WorkBuddy 一致：行勾选 = 参与账号池轮换 & 批量操作对象（唯一数据源，避免两套勾选打架）。
+  const poolCheckedAccounts = accounts.filter((a) => a.inPool !== false);
+  const selectedIds = poolCheckedAccounts.map((a) => a.id);
+  const allChecked = accounts.length > 0 && selectedIds.length === accounts.length;
+  const [selectAllBusy, setSelectAllBusy] = useState(false);
+  const setAllPool = async (nextChecked) => {
+    const ids = accounts.filter((a) => (nextChecked ? a.inPool === false : a.inPool !== false)).map((a) => a.id);
+    if (ids.length === 0) return;
+    setSelectAllBusy(true);
+    try {
+      await api('/accounts/batch', { method: 'POST', body: { ids, action: nextChecked ? 'in-pool' : 'out-pool' } });
+      await reload();
+    } catch (e) {
+      setNotice({ kind: 'error', text: `批量勾选失败：${errText(e)}` });
+    } finally {
+      setSelectAllBusy(false);
+    }
+  };
+  const detailAccount = accounts.find((a) => a.id === detailId) || null;
+  const remarkAccount = accounts.find((a) => a.id === remarkId) || null;
+
+
+  const onRefreshPhone = useCallback(async (account) => {
+    setPhoneBusyId(account.id);
+    try {
+      const out = await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action: 'sync-info' } });
+      if (out.account?.phone) setNotice({ kind: 'ok', text: `已获取手机号：${out.account.phone}` });
+      else setNotice({ kind: 'warn', text: '上游没有返回手机号，请用「备注」标记该账号' });
+      await reload({ force: true });
+    } catch (e) {
+      setNotice({ kind: 'error', text: `同步失败（可能需重新登录）：${errText(e)}` });
+    } finally {
+      setPhoneBusyId('');
+    }
+  }, [reload, setNotice]);
+
+  const runRowCheckin = async (account) => {
+    await onBatchRun([account.id], `正在给「${accountIdentityLabel(account)}」执行社区打卡…`);
+  };
+
+  const rowStatusLine = (account) => {
+    if (account.disabled) return <Row gap="0.4rem" align="center" wrap><span className="rc-faint">已停用，不参与请求</span><Tag tone={keepAliveCapability(account).tone} title={keepAliveCapability(account).hint}>{keepAliveCapability(account).label}{!keepAliveCapability(account).renewable ? '·到期需重登' : ''}</Tag></Row>;
+    if (needsRelogin(account)) return <span className="rc-err-text" title={account.lastError || ""}>{account.expiresInSec <= 0 ? '令牌已过期 · 需重新登录' : (account.lastError || '需重新登录').slice(0, 34)}</span>;
+    if (account.lastError) return <span className="rc-warn-text" title={account.lastError}>{account.lastError.slice(0, 34)}</span>;
+    return (
+      <Row gap="0.4rem" wrap align="center">
+        <span className="rc-ok-text">✓ 可用{account.lastAliveAt ? ` · 保活于 ${formatTimeAgo(account.lastAliveAt * 1000)}` : ''}</span>
+        <Tag tone={keepAliveCapability(account).tone} title={keepAliveCapability(account).hint}>
+          {keepAliveCapability(account).label}{!keepAliveCapability(account).renewable ? '·到期需重登' : ''}
+        </Tag>
+      </Row>
+    );
+  };
+
+  const stamps = (account) => {
+    const ov = overviewMap[account.id];
+    const daily = ov?.daily;
+    const cal = ov?.calendar;
+    return (
+      <div className="rc-stamps">
+        <span>
+          打卡：{cal === undefined ? <span className="rc-faint">…</span>
+            : cal.done ? <span className="rc-ok-text">已打卡{cal.consecutiveDays ? ` ${cal.consecutiveDays}天` : ''}</span>
+              : cal.activityStatus === 'active' ? <span className="rc-warn-text">未打卡</span>
+                : <span className="rc-faint">活动未开始/已结束</span>}
+        </span>
+        <span>
+          签到：{daily === undefined ? <span className="rc-faint">…</span>
+            : daily.status === 'claimed' ? <span className="rc-ok-text">已领</span>
+              : daily.claimable ? <span className="rc-warn-text">可领{daily.points || 300}</span>
+                : <span className="rc-faint">不可领</span>}
+        </span>
+      </div>
+    );
+  };
+
   return (
-    <Stack gap="0.9rem">
-      <SettingsGroup title="账号池">
-        <SettingsRow
-          title="启用账号池自动选号"
-          sub
-          description="关掉就永远用「当前选用」那个账号；开着只在勾选了「参与账号池」的账号里按 可用 → 快过期先花 → 积分高 → 凭据新 挑。"
-          control={(
-            <Switch
-              checked={state?.pool?.poolEnabled !== false}
-              onChange={(enabled) => onPool({ enabled })}
-              aria-label="启用账号池自动选号"
-            />
-          )}
-        />
-        <SettingsRow
-          title="令牌保活"
-          sub
-          description={!autoKeepAlive
-            ? '已关闭：本机不做任何自动保活，遇到 401/令牌过期也绝不刷新凭证（适合只使用、由另一台电脑保活的场景）。'
-            : state?.keepAlive === undefined
-              ? '尚未运行'
-              : `${state.keepAlive.enabled ? `每 ${state.keepAlive.intervalMinutes} 分钟` : '周期保活已暂停（间隔为 0）'} · 上次 ${formatTimeAgo((state.keepAlive.lastRunAt ?? 0) * 1000)} · 成功 ${state.keepAlive.lastOk} / 失败 ${state.keepAlive.lastFailed}`}
-          note={state?.keepAlive?.lastFailed > 0 ? '有账号保活失败，见账号卡片上的原因或日志' : undefined}
-          noteTone="warn"
-          control={(
+    <Stack gap="0.9rem" className="rc-wrap">
+      {error !== '' ? <Notice kind="error" title={`读取账号失败：${error}`} /> : null}
+
+      <div className={`rc-card rc-card-tint`}>
+        <Stack gap="0.6rem">
+          <Row between wrap align="center" gap="0.6rem">
+            <Row gap="0.5rem" align="center" wrap>
+              <Switch checked={poolEnabled} aria-label="启用账号池自动选号" onChange={(enabled) => onPool({ enabled })} />
+              <span className="rc-title">启用账号池自动选号</span>
+              <Tag tone={poolEnabled ? 'brand' : 'default'}>{poolEnabled ? '自动挑号' : '固定当前选用'}</Tag>
+            </Row>
+            <Row gap="0.4rem" wrap align="center">
+              <Tag tone="ok">可持久保活 {accounts.filter((a) => a.hasRefreshToken).length}</Tag>
+              <Tag tone="warn">仅 30 天有效 {accounts.filter((a) => !a.hasRefreshToken).length}</Tag>
+              <Text size="xs" tone="muted">{formatPoints(totals.points)} 分 · {totals.usable}/{totals.accounts} 可用</Text>
+            </Row>
+          </Row>
+          <Text size="sm" tone="muted">
+            {poolEnabled
+              ? '开启后每次请求在勾选了「参与账号池」的可用账号里自动轮换；关闭后固定用你选中的那个账号。'
+              : '已关闭自动选号：固定使用「当前选用」账号。'}
+          </Text>
+          <Row between wrap align="center" gap="0.5rem">
             <Row gap="0.5rem" align="center">
               <Switch
                 checked={autoKeepAlive}
@@ -515,142 +882,513 @@ function AccountsTab({ settings, state, error, loading, reload, busyAction, onAc
                   await reload();
                 }}
               />
-              <Button size="sm" variant="subtle" disabled={!autoKeepAlive} loading={busyAction === '__keepalive'} onClick={() => onKeepAlive()}>
-                立即保活
-              </Button>
+              <Text size="sm">令牌自动保活</Text>
+              <span className="rc-faint">每 {settings.value.accounts?.keepAliveMinutes ?? 30} 分钟 · 仅对可持久保活账号生效</span>
             </Row>
-          )}
-        />
-        <SettingsRow
-          title="池内账号"
-          sub
-          description={`${accounts.filter((a) => a.inPool !== false && a.usable !== false).length} 个可路由 / 共 ${accounts.length} 个`}
-          control={(
-            <Row gap="0.4rem" wrap>
-              <Button size="sm" variant="subtle" loading={busyAction === '__adopt'} onClick={() => onAdoptDesktop()}>
-                从桌面端导入
-              </Button>
-              <Button size="sm" variant="subtle" loading={busyAction === '__export'} onClick={() => onExport()}>
-                导出
-              </Button>
-              <Button size="sm" variant="subtle" loading={busyAction === '__checkin'} onClick={() => onBatchCheckin()}>
-                批量签到
-              </Button>
-              <Button size="sm" variant="subtle" onClick={() => setImportOpen((open) => !open)}>
-                {importOpen ? '收起导入' : '导入账号'}
-              </Button>
-            </Row>
-          )}
-        />
-        {importOpen ? (
-          <SettingsRow
-            title="粘贴账号 JSON"
-            sub
-            layout="block"
-            description="支持本插件导出、workbuddy2api 的 platform-accounts（含 IAM 令牌），或单个 { access_token }。"
-            control={(
-              <Stack gap="0.4rem">
-                <Textarea rows={5} value={importText} spellCheck={false} placeholder='[{"credential":{"access_token":"..."}}]' onChange={(e) => setImportText(e.target.value)} />
-                <Row gap="0.4rem">
-                  <Button size="sm" variant="primary" loading={busyAction === '__import'} disabled={importText.trim() === ''} onClick={() => onImport()}>
-                    导入
-                  </Button>
-                  {importResult !== '' ? <Text size="sm" tone="muted">{importResult}</Text> : null}
-                </Row>
-              </Stack>
-            )}
-          />
-        ) : null}
-      </SettingsGroup>
+            <Button size="sm" variant="subtle" disabled={!autoKeepAlive} loading={busyMap.__keepalive} onClick={onKeepAlive}>立即保活全部</Button>
+          </Row>
+        </Stack>
+      </div>
 
-      <SettingsGroup title="账号池总览">
-        <SettingsRow
-          title="可用积分合计"
-          sub
-          description={`${formatPoints(totals.points)} 分 · ${totals.usable}/${totals.accounts} 个账号可路由 · ${formatTimeAgo(state?.lastSyncAt)}${totals.expiringSoon ? ` · ${totals.expiringSoon} 个账号 24 小时内到期` : ''}`}
-          control={(
-            <Button size="sm" variant="subtle" loading={loading} onClick={() => { void reload({ force: true }); }}>
-              重新同步
+      <div>
+        <div className="rc-list-head">
+          <div>
+            <div className="rc-title">本池账号（{accounts.length}）</div>
+            <div className="rc-sub">勾选框同时决定「参与轮换」和「下方批量操作」的账号集合</div>
+          </div>
+          <Row gap="0.4rem" wrap align="center">
+            <Button size="sm" variant="primary" onClick={() => { setAddTab('browser'); setAddOpen(true); }}>添加账号</Button>
+            <Text size="sm" tone="muted">已勾 {selectedIds.length} / {accounts.length}</Text>
+            <Button size="sm" variant="ghost" loading={selectAllBusy} onClick={() => { void setAllPool(!allChecked); }}>
+              {allChecked ? '全不选' : '全选'}
             </Button>
-          )}
-        />
-      </SettingsGroup>
+          </Row>
+        </div>
 
-      {error !== '' ? <Notice kind="error" title={`读取账号失败：${error}`} /> : null}
-      {notice ? <Notice kind={notice.kind} title={notice.text} dismissible /> : null}
-      {state?.catalogError ? <Notice kind="warn" title={`模型目录读取失败：${state.catalogError}`} /> : null}
+        <div className="rc-batch-bar">
+          <div className="rc-batch-left">
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={accounts.length === 0 || selectedIds.length === 0 || Boolean(busyMap.__batchTest)}
+              loading={Boolean(busyMap.__batchCheckin)}
+              onClick={() => onBatchRun(selectedIds, '正在按账号逐个执行签到与社区打卡…')}
+            >
+              签到勾选的账号
+            </Button>
+            <Button
+              size="sm"
+              variant="subtle"
+              disabled={accounts.length === 0 || selectedIds.length === 0 || Boolean(busyMap.__batchCheckin)}
+              loading={Boolean(busyMap.__batchTest)}
+              onClick={() => onBatchRun(selectedIds, null, 'test')}
+            >
+              测试勾选的账号
+            </Button>
+          </div>
+          <div className="rc-batch-right">
+            <Button size="sm" variant="ghost" loading={overviewLoading} onClick={onRefreshOverview}>刷新状态</Button>
+            <Button size="sm" variant="ghost" loading={loading} onClick={() => { void reload({ force: true }); }}>同步积分</Button>
+          </div>
+        </div>
 
-      {accounts.length === 0 && !loading ? (
-        <EmptyState
-          title="还没有登录小浣熊账号"
-          description="点上面的「开始登录」，用微信或手机号在官方授权页登录一次，插件会自动保存账号并领桌面端登录积分。"
-        />
-      ) : null}
+        {busyMap.__batchCheckin && busyMap.__progressText ? <Notice kind="info" title={busyMap.__progressText} /> : null}
 
-      {accounts.length > 0 ? (
-        <Grid gap="0.75rem" minColumn="22rem">
-          {accounts.map((account) => (
-            <AccountCard key={account.id} account={account} busy={busyAction} onAction={onAction} state={state} />
-          ))}
-        </Grid>
-      ) : null}
+        {accounts.length === 0 ? (
+          <EmptyState title="还没有小浣熊账号" description="点下方「添加账号」用浏览器授权或微信扫码登录一次，手机号会自动显示在账号行里。" />
+        ) : (
+          <>
+          <div className="rc-legend"><span>账号（勾选参与轮换与批量签到）</span><span>状态 · 今日打卡/签到 · 操作</span></div>
+          <div className="rc-table rc-table-attached">
+            {accounts.map((account) => {
+              const balance = account.quota?.balance;
+              const cal = overviewMap[account.id]?.calendar;
+                            const currentBusy = false;
+              return (
+                <div key={account.id} className={`rc-row${state?.pool?.selectedId === account.id ? ' rc-row-selected' : ''}${account.disabled ? ' rc-row-disabled' : ''}`}>
+                  <AccountIdentityCell
+                    account={account}
+                    overview={overviewMap[account.id]}
+                    onTogglePool={onTogglePool}
+                    onEditRemark={(a) => setRemarkId(a.id)}
+                  />
+                  <div className="rc-cell">
+                    <div><span className="rc-pts">{formatPoints(balance)}</span> <span className="rc-faint">分</span></div>
+                    <div className={account.expiresInSec <= 0 ? 'rc-err-text' : account.hasRefreshToken ? 'rc-faint' : 'rc-warn-text'} title={keepAliveCapability(account).hint}>{formatDuration(account.expiresInSec)}</div>
+                  </div>
+                  <div className="rc-cell">
+                    {rowStatusLine(account)}
+                    {stamps(account)}
+                  </div>
+                  <div className="rc-row-actions">
+                    {needsRelogin(account) ? (
+                      <Button size="sm" variant="subtle" onClick={() => { setAddTab('browser'); setAddOpen(true); }}>重新登录</Button>
+                    ) : null}
+                    {!needsRelogin(account) ? (
+                      <Button
+                        size="sm"
+                        variant={cal?.done ? 'ghost' : 'subtle'}
+                        disabled={account.disabled || cal?.done || Boolean(busyMap.__batchCheckin)}
+                        loading={busyMap.__rowCheckinId === account.id || currentBusy}
+                        title={`给 ${accountIdentityLabel(account)} 执行社区打卡`}
+                        onClick={() => { void runRowCheckin(account); }}
+                      >
+                        {cal?.done ? '已打卡' : '打卡'}
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={account.disabled || Boolean(busyMap.__batchTest)}
+                      loading={busyMap[`${account.id}:test`] === true}
+                      onClick={() => onAccountAction(account, 'test')}
+                    >测试</Button>
+                    <Button size="sm" variant="ghost" onClick={() => setDetailId(account.id)}>详情</Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          </>
+        )}
+
+        <div className="rc-bottom-bar">
+          <Row gap="0.4rem" wrap>
+            <Button size="sm" variant="subtle" onClick={() => { setAddTab('qr'); setAddOpen(true); }}>微信扫码</Button>
+            <Button size="sm" variant="subtle" onClick={() => { setAddTab('import'); setAddOpen(true); }}>导入账号</Button>
+            <Button size="sm" variant="subtle" loading={busyMap.__adopt} onClick={async () => {
+              setBusyMap((prev) => ({ ...prev, __adopt: true }));
+              try {
+                const out = await api('/accounts/adopt-desktop', { method: 'POST' });
+                const acc = out.account;
+                await api('/accounts/sync-info', { method: 'POST', body: { onlyMissing: true } }).catch(() => null);
+                setNotice({ kind: 'ok', text: `已从桌面端导入：${acc?.name || ''}${acc?.phone ? `（${acc.phone}）` : ''}` });
+                await reload({ force: true });
+              } catch (e) {
+                setNotice({ kind: 'error', text: `从桌面端导入失败：${errText(e)}` });
+              } finally {
+                setBusyMap((prev) => ({ ...prev, __adopt: false }));
+              }
+            }}>从桌面端导入</Button>
+            <Button size="sm" variant="subtle" onClick={() => {
+              void (async () => {
+                try {
+                  const out = await api('/accounts/export', { method: 'POST', body: {} });
+                  setNotice({ kind: 'ok', text: `已导出 ${out.count} 个账号到本机：${out.path}` });
+                } catch (e) {
+                  setNotice({ kind: 'error', text: `导出失败：${errText(e)}` });
+                }
+              })();
+            }}>导出账号</Button>
+          </Row>
+          <Text size="xs" tone="muted">{loading ? '同步中…' : formatTimeAgo(state?.lastSyncAt)}</Text>
+        </div>
+      </div>
+
+      <AddAccountModal
+        open={addOpen}
+        initialTab={addTab}
+        onClose={() => setAddOpen(false)}
+        onDone={async () => {
+          await api('/accounts/sync-info', { method: 'POST', body: { onlyMissing: true } }).catch(() => null);
+          await reload({ force: true });
+          await onRefreshOverview();
+        }}
+      />
+      <RemarkModal
+        account={remarkAccount}
+        onClose={() => setRemarkId('')}
+        onSaved={async () => { await reload(); }}
+      />
+      <AccountDetailModal
+        account={detailAccount}
+        state={state}
+        busyMap={busyMap}
+        busyAction={detailAccount ? Object.keys(busyMap).find((k) => k.startsWith(`${detailAccount.id}:`) && busyMap[k])?.split(':')[1] || '' : ''}
+        onClose={() => setDetailId('')}
+        onAction={onAccountAction}
+        onRefreshPhone={onRefreshPhone}
+        phoneBusy={Boolean(detailAccount && phoneBusyId === detailAccount.id)}
+      />
     </Stack>
   );
 }
 
-function ModelsTab({ settings, state, reload, loading }) {
-  const [query, setQuery] = useState('');
-  const models = state?.models ?? [];
-  const disabled = settings.value.catalog?.disabledModels ?? [];
-  const isDisabled = (model) => disabled.includes(model.id);
-  const enabledIds = models.filter((model) => !isDisabled(model)).map((model) => model.id);
-  const byId = useMemo(() => new Map(models.map((model) => [model.id, model])), [models]);
+/** 签到打卡：明确区分两种业务，并且每一行/每次执行都绑定到具体账号（手机号/备注）。 */
+function CheckinTab({ state, reload, settings, setNotice }) {
+  const accounts = state?.accounts ?? [];
+  const [overview, setOverview] = useState({ accounts: [], auto: null });
+  const [loading, setLoading] = useState(false);
+  const [busyId, setBusyId] = useState('');
+  const [rowResults, setRowResults] = useState({});
+  const accountsCfg = groupOf(settings, 'accounts');
+  const activityCode = '2026-winter';
 
-  const items = useMemo(() => models.map((model) => {
-    const tags = [];
-    if (model.supportsImages) tags.push({ label: '图片', tone: 'ok' });
-    if ((model.efforts ?? []).length > 0) tags.push({ label: '思考', tone: 'brand' });
-    if (model.supportsToolCall) tags.push({ label: '工具', tone: 'default' });
-    if (model.visible === false) tags.push({ label: '内部', tone: 'warn' });
-    if (model.promotionNote) tags.push({ label: model.promotionNote, tone: 'ok' });
-    else if (model.billingStatus === 'limited_free') tags.push({ label: '限免', tone: 'ok' });
-    if (typeof model.multiplier === 'number') tags.push({ label: `x${model.multiplier}`, tone: 'default' });
-    return {
-      id: model.id,
-      name: model.name || model.id,
-      group: '小浣熊',
-      description: model.description || undefined,
-      tags,
-      meta: `${Math.round((model.contextWindow ?? 0) / 1000)}k${(model.efforts ?? []).length ? ` · ${model.efforts.join('/')}` : ''}${typeof model.effectiveMultiplier === 'number' && model.effectiveMultiplier === 0 ? ' · 当前免费' : ''}`,
-    };
-  }), [models]);
+  const loadOverview = useCallback(async () => {
+    setLoading(true);
+    try {
+      setOverview(await api(`/checkin/overview?activityCode=${encodeURIComponent(activityCode)}`));
+    } catch (e) {
+      setNotice?.({ kind: 'error', text: `读取签到状态失败：${errText(e)}` });
+    } finally {
+      setLoading(false);
+    }
+  }, [activityCode, setNotice]);
 
-  const toggle = (id, enabled) => {
-    const next = new Set(disabled);
-    if (enabled) next.delete(id);
-    else next.add(id);
-    void settings.setField('catalog', { ...(settings.value.catalog ?? DEFAULTS.catalog), disabledModels: [...next] });
+  useEffect(() => { void loadOverview(); }, [loadOverview]);
+
+  const runCommunity = useCallback(async (accountIds) => {
+    const key = accountIds.length === 1 ? accountIds[0] : '__all';
+    setBusyId(key);
+    try {
+      const out = await api('/checkin/desktop-auto', {
+        method: 'POST',
+        body: { accountIds, activityCode, includeDaily: true, force: true },
+      });
+      const lines = (out.results ?? []).map((r) => {
+        const parts = [];
+        if (r.community) parts.push(r.community.ok ? (r.community.already ? '社区已打过卡' : '社区打卡成功') : `社区未成功：${r.community.message}`);
+        if (r.daily) parts.push(r.daily.status === 'claimed' ? '积分已领' : r.daily.message);
+        return `${r.label}：${parts.join('；')}`;
+      });
+      setRowResults((prev) => {
+        const next = { ...prev };
+        for (const r of out.results ?? []) {
+          next[r.id] = r.community ? r.community.message : '';
+        }
+        return next;
+      });
+      if (lines.length === 0) setNotice?.({ kind: 'info', text: out.reason || '本次没有需要执行的账号' });
+      else setNotice?.({ kind: out.ok ? 'ok' : 'warn', text: lines.join('\n') });
+      await loadOverview();
+      await reload();
+    } catch (e) {
+      setNotice?.({ kind: 'error', text: `执行失败：${errText(e)}` });
+    } finally {
+      setBusyId('');
+    }
+  }, [activityCode, loadOverview, reload, setNotice]);
+
+  const claimWithCaptcha = async (account, captcha) => {
+    setBusyId(captcha ? `${account.id}:captcha` : `${account.id}:popup`);
+    try {
+      const out = await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action: 'claim-daily', captchaParam: captcha || '' } });
+      setNotice?.({ kind: out.status === 'claimed' ? 'ok' : 'warn', text: `${accountIdentityLabel(account)}：${out.message}` });
+      await loadOverview();
+      await reload({ force: true });
+    } catch (e) {
+      setNotice?.({ kind: 'error', text: `${accountIdentityLabel(account)} 领取失败：${errText(e)}` });
+    } finally {
+      setBusyId('');
+    }
   };
+
+  const ovById = useMemo(() => {
+    const m = {};
+    for (const row of overview.accounts || []) m[row.id] = row;
+    return m;
+  }, [overview]);
+  const activeCount = accounts.filter((a) => !a.disabled).length;
+  const doneCommunity = accounts.filter((a) => ovById[a.id]?.calendar?.done).length;
+  const claimedDaily = accounts.filter((a) => ovById[a.id]?.daily?.status === 'claimed').length;
+
+  return (
+    <Stack gap="0.9rem" className="rc-wrap">
+      <div className="rc-card rc-card-tint">
+        <Stack gap="0.6rem">
+          <Row between wrap align="center" gap="0.5rem">
+            <Row gap="0.5rem" align="center">
+              <Switch
+                checked={accountsCfg.autoWinterCheckin !== false}
+                aria-label="自动签到与打卡"
+                onChange={(next) => { void settings.setField('accounts', { ...accountsCfg, autoWinterCheckin: next }); }}
+              />
+              <span className="rc-title">自动签到与社区打卡</span>
+            </Row>
+            <Row gap="0.4rem" wrap>
+              <Button size="sm" variant="ghost" loading={loading} onClick={() => { void loadOverview(); }}>刷新状态</Button>
+              <Button
+                size="sm"
+                variant="primary"
+                loading={busyId === '__all'}
+                disabled={activeCount === 0}
+                onClick={() => { void runCommunity(accounts.filter((a) => !a.disabled).map((a) => a.id)); }}
+              >
+                全部账号立即执行
+              </Button>
+            </Row>
+          </Row>
+          <Text size="sm" tone="muted">
+            每个账号单独计算与执行：切到该账号后先在客户端点「领取积分」弹窗（自动拖滑块，少数被拦时手动划一下即可），再跑社区活动案例，结束后自动恢复原桌面账号。
+          </Text>
+          <Row gap="0.8rem" wrap>
+            <Tag tone="brand">社区打卡：{doneCommunity}/{activeCount} 已完成</Tag>
+            <Tag>积分签到：{claimedDaily}/{activeCount} 已领</Tag>
+            {overview.auto?.intervalMinutes ? <Text size="xs" tone="muted">后台每 {overview.auto.intervalMinutes} 分钟自动检查未完成的账号</Text> : null}
+          </Row>
+        </Stack>
+      </div>
+
+      {accounts.length === 0 ? (
+        <EmptyState title="还没有账号" description="先到「账号」标签添加账号，这里才会按账号列出打卡与签到状态。" />
+      ) : (
+        <div className="rc-checkin-grid">
+          <div className="rc-checkin-head">
+            <span>账号（手机号 / 备注）</span>
+            <span>打卡与签到今日状态</span>
+            <span style={{ textAlign: 'right' }}>操作</span>
+          </div>
+          {accounts.map((account) => {
+            const ov = ovById[account.id];
+            const cal = ov?.calendar;
+            const daily = ov?.daily;
+            const isRowBusy = busyId === account.id || busyId === `${account.id}:captcha`;
+            return (
+              <div key={account.id} className="rc-checkin-row">
+                <div className="rc-cell">
+                  <div className="rc-id-line">
+                    <span className="rc-name">{account.remark || account.name || account.id}</span>
+                    {account.disabled ? <Tag tone="default">已停用</Tag> : null}
+                    {needsRelogin(account) ? <Tag tone="error">需重新登录</Tag> : null}
+                  </div>
+                  <div className="rc-id-line">
+                    {account.phone ? <span className="rc-phone">{account.phone}</span> : <span className="rc-faint">无手机号</span>}
+                  </div>
+                </div>
+                <div className="rc-cell">
+                  <div>
+                    <span className="rc-faint">打卡 </span>
+                    {cal === undefined ? <span className="rc-faint">读取中…</span>
+                      : cal.done ? <span className="rc-ok-text">已打卡（连续 {cal.consecutiveDays} 天）</span>
+                        : cal.activityStatus === 'active' ? <span className="rc-warn-text">未打卡</span>
+                          : <span className="rc-faint">活动未开始/已结束</span>}
+                  </div>
+                  <div>
+                    <span className="rc-faint">签到 </span>
+                    {daily === undefined ? <span className="rc-faint">读取中…</span>
+                      : daily.status === 'claimed' ? <span className="rc-ok-text">已领 300 分</span>
+                        : daily.claimable ? <span className="rc-warn-text">可领 {daily.points || 300} 分（需过滑块）</span>
+                          : <span className="rc-faint">{daily.status === 'error' ? '查询失败' : '今日不可领'}</span>}
+                  </div>
+                  {rowResults[account.id] ? <span className="rc-faint" title={rowResults[account.id]}>{String(rowResults[account.id]).slice(0, 40)}</span> : null}
+                </div>
+                <div className="rc-row-actions">
+                  <Button
+                    size="sm"
+                    variant={cal?.done ? 'ghost' : 'subtle'}
+                    disabled={account.disabled || needsRelogin(account) || cal?.done}
+                    loading={busyId === account.id}
+                    onClick={() => { void runCommunity([account.id]); }}
+                  >
+                    {cal?.done ? '已打卡' : '打卡'}
+                  </Button>
+                  {daily?.claimable ? (
+                    <Button size="sm" variant="subtle" loading={busyId === `${account.id}:popup`} disabled={account.disabled || isRowBusy} onClick={() => { void claimWithCaptcha(account, ''); }}>领取积分</Button>
+                  ) : null}
+                  <DailyClaimInlineButton
+                    disabled={isRowBusy || account.disabled}
+                    onSubmit={(captcha) => claimWithCaptcha(account, captcha)}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <Text size="xs" tone="muted">提示：粘贴滑块验证码参数仅对该行账号生效（在官网过了滑块、或自己拿到 captcha_param 时使用），不会发给其他账号。</Text>
+    </Stack>
+  );
+}
+
+function DailyClaimInlineButton({ onSubmit, disabled }) {
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState('');
+  if (!open) {
+    return <Button size="sm" variant="ghost" disabled={disabled} title="有 captcha_param 时粘贴领取" onClick={() => setOpen(true)}>验证码补领</Button>;
+  }
+  return (
+    <Stack gap="0.25rem" style={{ minWidth: '10rem' }}>
+      <TextInput value={value} placeholder="captcha_param" onChange={(e) => setValue(e.target.value)} />
+      <Row gap="0.25rem">
+        <Button size="sm" variant="subtle" disabled={disabled || !value.trim()} onClick={() => { void onSubmit(value); setOpen(false); setValue(''); }}>提交</Button>
+        <Button size="sm" variant="ghost" onClick={() => setOpen(false)}>取消</Button>
+      </Row>
+    </Stack>
+  );
+}
+
+/** 把上下文 token 数格式化成易读文案。 */
+function formatContextLabel(n) {
+  if (!n) return '—';
+  if (n >= 1048576) return `${+(n / 1048576).toFixed(2)}M`;
+  if (n >= 1000000 && n % 1000000 === 0) return `${n / 1000000}M`;
+  return `${Math.round(n / 1000)}k`;
+}
+
+const EFFORT_NAMES = {
+  none: '不思考（关闭）',
+  minimal: '极简 Minimal',
+  low: '低 Low',
+  medium: '中 Medium',
+  high: '高 High',
+  xhigh: '最高 Max',
+};
+
+function ModelsTab({ settings, state, reload, loading, setNotice }) {
+  const [query, setQuery] = useState('');
+  // 本地草稿：勾选与上下文修改先落草稿，点「保存模型配置」一次性写入并持久化。
+  const [draft, setDraft] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const models = state?.models ?? [];
+  const savedCatalog = useMemo(() => ({
+    ...(settings.value.catalog ?? DEFAULTS.catalog),
+    ...(state?.catalogConfig ?? {}),
+  }), [settings.value.catalog, state?.catalogConfig]);
+  const savedGlobalEffort = settings.value.generation?.defaultEffort ?? '';
+
+  useEffect(() => {
+    setDraft({
+      disabledModels: [...(savedCatalog.disabledModels ?? [])],
+      contextWindowOverride: Number(savedCatalog.contextWindowOverride ?? 0) || 0,
+      modelContextWindows: { ...(savedCatalog.modelContextWindows ?? {}) },
+      modelEfforts: { ...(savedCatalog.modelEfforts ?? {}) },
+      globalEffort: savedGlobalEffort,
+    });
+  }, [savedCatalog.disabledModels, savedCatalog.contextWindowOverride, savedCatalog.modelContextWindows, savedCatalog.modelEfforts, savedGlobalEffort]);
+
+  const effectiveDraft = draft ?? {
+    disabledModels: [...(savedCatalog.disabledModels ?? [])],
+    contextWindowOverride: Number(savedCatalog.contextWindowOverride ?? 0) || 0,
+    modelContextWindows: { ...(savedCatalog.modelContextWindows ?? {}) },
+    modelEfforts: { ...(savedCatalog.modelEfforts ?? {}) },
+    globalEffort: savedGlobalEffort,
+  };
+
+  const dirty = useMemo(() => JSON.stringify({
+    d: [...(effectiveDraft.disabledModels ?? [])].sort(),
+    c: effectiveDraft.contextWindowOverride || 0,
+    m: effectiveDraft.modelContextWindows || {},
+    e: effectiveDraft.modelEfforts || {},
+    g: effectiveDraft.globalEffort || '',
+  }) !== JSON.stringify({
+    d: [...(savedCatalog.disabledModels ?? [])].sort(),
+    c: Number(savedCatalog.contextWindowOverride ?? 0) || 0,
+    m: savedCatalog.modelContextWindows || {},
+    e: savedCatalog.modelEfforts || {},
+    g: savedGlobalEffort || '',
+  }), [effectiveDraft, savedCatalog]);
+
+  const updateDraft = (patch) => setDraft((prev) => ({ ...(prev ?? effectiveDraft), ...patch }));
+  const isDisabled = (id) => effectiveDraft.disabledModels.includes(id);
+  const effectiveCtxOf = (model) => {
+    const own = Number(effectiveDraft.modelContextWindows?.[model.id]);
+    if (own > 0) return own;
+    if (effectiveDraft.contextWindowOverride > 0) return effectiveDraft.contextWindowOverride;
+    return model.upstreamContextWindow ?? model.contextWindow ?? 0;
+  };
+
+  const saveDraft = async () => {
+    setSaving(true);
+    try {
+      const nextCatalog = {
+        ...(settings.value.catalog ?? DEFAULTS.catalog),
+        disabledModels: effectiveDraft.disabledModels,
+        contextWindowOverride: Number(effectiveDraft.contextWindowOverride || 0),
+        modelContextWindows: effectiveDraft.modelContextWindows || {},
+        modelEfforts: effectiveDraft.modelEfforts || {},
+      };
+      const nextGeneration = {
+        ...(settings.value.generation ?? DEFAULTS.generation),
+        defaultEffort: effectiveDraft.globalEffort || '',
+      };
+      const ok = await settings.update({ catalog: nextCatalog, generation: nextGeneration });
+      if (ok === false) throw new Error('保存被宿主拒绝（请查看错误提示）');
+      setDraft(null);
+      await reload({ force: true });
+      setNotice?.({ kind: 'ok', text: '模型勾选、上下文与推理强度已保存并立即生效（DSH 模型选择器已同步）' });
+    } catch (e) {
+      setNotice?.({ kind: 'error', text: `保存失败：${errText(e)}` });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const setAllContexts = (tokens) => {
+    if (tokens === 0) {
+      updateDraft({ contextWindowOverride: 0, modelContextWindows: {} });
+      return;
+    }
+    const map = {};
+    for (const m of models) map[m.id] = tokens;
+    updateDraft({ contextWindowOverride: tokens, modelContextWindows: map });
+  };
+
+  const modelsById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
   return (
     <Stack gap="0.6rem">
+      {dirty ? (
+        <div className="rc-bottom-bar" style={{ position: 'sticky', top: 0, zIndex: 5, background: 'var(--rc-surface)' }}>
+          <Text size="sm">有未保存的模型配置更改</Text>
+          <Row gap="0.4rem">
+            <Button size="sm" variant="ghost" disabled={saving} onClick={() => setDraft(null)}>放弃更改</Button>
+            <Button size="sm" variant="primary" loading={saving} onClick={() => { void saveDraft(); }}>保存模型配置</Button>
+          </Row>
+        </div>
+      ) : null}
       <SettingsGroup title="目录">
         <SettingsRow
           title="模型来源"
           sub
-          description="读官方 model_catalog（categories[type=chat]）；「停用」只影响 DSH 选择器，不改变上游。"
+          description="读官方 model_catalog；取消勾选只把该模型从 DSH 模型选择器隐藏，不会从本列表消失。"
           note={state?.catalogError ? `上次刷新失败：${state.catalogError}` : undefined}
           noteTone="warn"
-          control={(
-            <Button size="sm" variant="ghost" loading={loading} onClick={() => { void reload({ force: true }); }}>
-              刷新目录
-            </Button>
-          )}
+          control={<Button size="sm" variant="ghost" loading={loading} onClick={() => { void reload({ force: true }); }}>刷新目录</Button>}
         />
         <SettingsRow
           title="图片输入"
           sub
-          description="auto 跟随目录（tags 含 vision 的模型才发图）；关闭后 DSH 会自己把图转成占位文本。"
+          description="auto 跟随目录；关闭后 DSH 会自己把图转成占位文本。"
           busy={settings.isPending('images')}
           control={(
             <SegmentedControl
@@ -664,48 +1402,150 @@ function ModelsTab({ settings, state, reload, loading }) {
         <SettingsRow
           title="列出内部模型"
           sub
-          description="上游 visible:false 的默认 / 内部模型（如 raccoon-xxxx）也显示出来。"
+          description="上游 visible:false 的默认 / 内部模型也显示出来。"
           control={(
             <Switch
               checked={settings.value.catalog?.includeHidden !== false}
-              onChange={(includeHidden) => {
-                void settings.setField('catalog', { ...(settings.value.catalog ?? DEFAULTS.catalog), includeHidden });
-              }}
+              onChange={(includeHidden) => { void settings.setField('catalog', { ...(settings.value.catalog ?? DEFAULTS.catalog), includeHidden }); }}
             />
           )}
         />
+        <SettingsRow
+          title="统一上下文上限"
+          sub
+          description="上游 model_catalog 目前把模型上下文统一报成 512K。可在这里批量设为 1M，也可在下方逐模型单独改。"
+          controlWidth="compact"
+          control={(
+            <Select
+              aria-label="统一上下文上限"
+              value={String(effectiveDraft.contextWindowOverride || 0)}
+              onChange={(ev) => {
+                const v = Number(ev.target.value);
+                setAllContexts(v);
+              }}
+            >
+              <option value="0">跟随上游</option>
+              <option value="524288">512K</option>
+              <option value="1048576">1M（1024K）</option>
+              <option value="1000000">1M（100万）</option>
+            </Select>
+          )}
+        />
+        <SettingsRow
+          title="默认推理强度"
+          sub
+          description="设置所有模型默认的思考档位（会作为默认选项同步给 DSH 模型选择器，也可在下方逐模型覆盖）。"
+          control={(
+            <Select
+              aria-label="默认推理强度"
+              value={effectiveDraft.globalEffort || ''}
+              onChange={(ev) => updateDraft({ globalEffort: ev.target.value })}
+            >
+              <option value="">跟随上游默认</option>
+              <option value="none">不思考（关闭推理）</option>
+              <option value="minimal">极简 Minimal</option>
+              <option value="low">低 Low</option>
+              <option value="medium">中 Medium</option>
+              <option value="high">高 High</option>
+              <option value="xhigh">最高 Max</option>
+            </Select>
+          )}
+        />
       </SettingsGroup>
+
       <ModelList
-        models={items}
-        enabledIds={enabledIds}
-        onToggle={toggle}
+        models={models.map((m) => ({
+          id: m.id,
+          name: m.name || m.id,
+          group: '小浣熊',
+          description: m.description && m.description !== m.name ? m.description : undefined,
+          tags: [
+            ...(m.supportsImages ? [{ label: '图片', tone: 'ok' }] : []),
+            ...(m.visible === false ? [{ label: '内部', tone: 'warn' }] : []),
+          ],
+          meta: `ID: ${m.id} · 上游上下文 ${formatContextLabel(m.upstreamContextWindow)}`,
+        }))}
+        enabledIds={models.filter((m) => !isDisabled(m.id)).map((m) => m.id)}
+        onToggle={(id, enabled) => {
+          const next = new Set(effectiveDraft.disabledModels);
+          if (enabled) next.delete(id); else next.add(id);
+          updateDraft({ disabledModels: [...next] });
+        }}
         onBatchToggle={(ids, enabled) => {
-          const next = new Set(disabled);
-          for (const id of ids) {
-            if (enabled) next.delete(id);
-            else if (byId.has(id)) next.add(id);
-          }
-          void settings.setField('catalog', { ...(settings.value.catalog ?? DEFAULTS.catalog), disabledModels: [...next] });
+          const next = new Set(effectiveDraft.disabledModels);
+          for (const id of ids) { if (enabled) next.delete(id); else next.add(id); }
+          updateDraft({ disabledModels: [...next] });
         }}
         search={query}
         onSearchChange={setQuery}
         searchable
-        searchPlaceholder="筛选模型…"
-        collapsibleGroups
+        searchPlaceholder="筛选模型名称 / ID…"
+        collapsibleGroups={false}
         showEnabledFilter
+        enabledOnlyLabel="只看已启用"
+        enableAllLabel="全部启用"
+        disableAllLabel="全部停用"
+        clearLabel="清除"
         loading={loading && models.length === 0}
         refreshing={loading}
         emptyState={<EmptyState title="没有可用模型" description="先登录账号，再点上方刷新目录。" />}
+        renderActions={(item) => {
+          const m = modelsById.get(item.id);
+          if (!m) return null;
+          const ctxVal = effectiveCtxOf(m);
+          const efforts = Array.isArray(m.efforts) ? m.efforts : [];
+          const configuredEffort = effectiveDraft.modelEfforts?.[m.id] ?? '';
+          const shownEffort = configuredEffort || m.defaultEffort || '';
+          return (
+            <>
+              {efforts.length > 0 ? (
+                <Select
+                  className="rc-model-select"
+                  aria-label={`${m.id} 推理强度`}
+                  title="推理强度（默认思考档位）"
+                  value={shownEffort}
+                  onChange={(ev) => {
+                    const next = { ...effectiveDraft.modelEfforts, [m.id]: ev.target.value };
+                    updateDraft({ modelEfforts: next });
+                  }}
+                >
+                  {efforts.map((ef) => <option key={ef} value={ef}>{EFFORT_NAMES[ef] ?? ef}</option>)}
+                </Select>
+              ) : null}
+              <Select
+                className="rc-model-select rc-model-select--ctx"
+                aria-label={`${m.id} 上下文上限`}
+                title="上下文上限（token）"
+                value={String(ctxVal)}
+                onChange={(ev) => {
+                  const next = { ...effectiveDraft.modelContextWindows, [m.id]: Number(ev.target.value) };
+                  updateDraft({ modelContextWindows: next });
+                }}
+              >
+                <option value="262144">256K</option>
+                <option value="512000">512K</option>
+                <option value="524288">512K(二进制)</option>
+                <option value="1000000">1M(百万)</option>
+                <option value="1048576">1M(1024K)</option>
+                {![262144, 512000, 524288, 1000000, 1048576].includes(ctxVal) ? <option value={String(ctxVal)}>{formatContextLabel(ctxVal)}</option> : null}
+              </Select>
+            </>
+          );
+        }}
       />
+      <Row between wrap align="center" gap="0.5rem">
+        <Text size="xs" tone="muted">
+          提示：每行开关切换启用状态；右侧下拉框从左到右依次为「推理强度」和「上下文上限」。改完点下方保存一次性生效。
+        </Text>
+        <Button size="sm" variant="primary" disabled={!dirty} loading={saving} onClick={() => { void saveDraft(); }}>保存模型配置</Button>
+      </Row>
     </Stack>
   );
 }
 
 function NumberRow({ title, description, value, onCommit, min, max, step, busy }) {
   const [draft, setDraft] = useState(String(value ?? ''));
-  useEffect(() => {
-    setDraft(String(value ?? ''));
-  }, [value]);
+  useEffect(() => { setDraft(String(value ?? '')); }, [value]);
   return (
     <SettingsRow
       title={title}
@@ -729,9 +1569,7 @@ function NumberRow({ title, description, value, onCommit, min, max, step, busy }
             }
             onCommit(Math.round(next));
           }}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') event.currentTarget.blur();
-          }}
+          onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
         />
       )}
     />
@@ -773,505 +1611,71 @@ function AdvancedTab({ settings }) {
           sub
           description="多个账号时按哪种顺序挑号发请求。"
           control={(
-            <Select
-              value={accounts.autoSelect ?? 'round-robin'}
-              onChange={(event) => { void settings.setField('accounts', { ...accounts, autoSelect: event.target.value }); }}
-            >
+            <Select value={accounts.autoSelect ?? 'round-robin'} onChange={(event) => { void settings.setField('accounts', { ...accounts, autoSelect: event.target.value }); }}>
               <option value="round-robin">轮询</option>
               <option value="first">固定第一个</option>
               <option value="least-used">最久未用</option>
             </Select>
           )}
         />
-        <NumberRow
-          title="令牌到期前刷新（分钟）"
-          description="0 = 只在收到 401 时刷新；「自动保活」关闭时完全不刷新"
-          value={accounts.refreshBeforeExpiryMinutes}
-          min={0}
-          max={10080}
-          onCommit={(refreshBeforeExpiryMinutes) => { void settings.setField('accounts', { ...accounts, refreshBeforeExpiryMinutes }); }}
-        />
-        <NumberRow
-          title="保活间隔（分钟）"
-          description="刷令牌 + 设备心跳；0 = 关闭周期任务；受「自动保活」总开关控制"
-          value={accounts.keepAliveMinutes}
-          min={0}
-          max={1440}
-          onCommit={(keepAliveMinutes) => { void settings.setField('accounts', { ...accounts, keepAliveMinutes }); }}
-        />
         <SettingsRow
-          title="登录后自动领桌面端积分"
+          title="自动切桌面客户端账号打卡"
           sub
-          description="官方幂等接口，首次登录通常 +3000。"
+          description="社区打卡时若桌面登录的是别的账号，自动临时切换并在完成后恢复；关闭则只给当前桌面账号打卡。"
           control={(
             <Switch
-              checked={accounts.grantDesktopPoints !== false}
-              onChange={(grantDesktopPoints) => { void settings.setField('accounts', { ...accounts, grantDesktopPoints }); }}
+              checked={accounts.autoDesktopSwitchCheckin !== false}
+              onChange={(next) => { void settings.setField('accounts', { ...accounts, autoDesktopSwitchCheckin: next }); }}
             />
           )}
         />
-        <NumberRow
-          title="登录回调端口"
-          description="本机回环端口；被占用时自动换随机端口"
-          value={login.callbackPort}
-          min={0}
-          max={65535}
-          onCommit={(callbackPort) => { void settings.setField('login', { ...login, callbackPort }); }}
+        <SettingsRow
+          title="自动尝试积分每日签到"
+          sub
+          description="定时检查未领积分的账号，在桌面客户端点「领取积分」弹窗并自动拖滑块（手动执行走批量按钮，此开关管定时轮）。"
+          control={(
+            <Switch
+              checked={accounts.autoDailyCheckin !== false}
+              onChange={(next) => { void settings.setField('accounts', { ...accounts, autoDailyCheckin: next }); }}
+            />
+          )}
         />
+        <NumberRow title="令牌到期前刷新（分钟）" description="仅对带 refresh_token（可持久保活）的账号生效；仅 30 天 IAM/扫码令牌到期仍需重新登录" value={accounts.refreshBeforeExpiryMinutes} min={0} max={10080} onCommit={(refreshBeforeExpiryMinutes) => { void settings.setField('accounts', { ...accounts, refreshBeforeExpiryMinutes }); }} />
+        <NumberRow title="保活间隔（分钟）" description="刷令牌 + 设备心跳；0 = 关闭周期任务" value={accounts.keepAliveMinutes} min={0} max={1440} onCommit={(keepAliveMinutes) => { void settings.setField('accounts', { ...accounts, keepAliveMinutes }); }} />
+        <SettingsRow title="登录后自动领桌面端积分" sub description="官方幂等接口，首次登录通常 +3000。" control={<Switch checked={accounts.grantDesktopPoints !== false} onChange={(grantDesktopPoints) => { void settings.setField('accounts', { ...accounts, grantDesktopPoints }); }} />} />
+        <NumberRow title="登录回调端口" description="本机回环端口；被占用时自动换随机端口" value={login.callbackPort} min={0} max={65535} onCommit={(callbackPort) => { void settings.setField('login', { ...login, callbackPort }); }} />
       </SettingsGroup>
-
       <SettingsGroup title="连接">
-        <SettingsRow
-          title="官方站点"
-          sub
-          description="默认 https://xiaohuanxiong.com，一般不用改"
-          controlWidth="wide"
-          busy={settings.isPending('baseUrl')}
-          control={<TextInput {...baseUrlInput.inputProps} spellCheck={false} />}
-        />
-        <SettingsRow
-          title="出站代理"
-          sub
-          description="http:// 或 socks5://，留空直连"
-          controlWidth="wide"
-          control={<TextInput {...proxyInput.inputProps} placeholder="socks5://127.0.0.1:7890" spellCheck={false} />}
-        />
+        <SettingsRow title="官方站点" sub description="默认 https://xiaohuanxiong.com，一般不用改" controlWidth="wide" busy={settings.isPending('baseUrl')} control={<TextInput {...baseUrlInput.inputProps} spellCheck={false} />} />
+        <SettingsRow title="出站代理" sub description="http:// 或 socks5://，留空直连" controlWidth="wide" control={<TextInput {...proxyInput.inputProps} placeholder="socks5://127.0.0.1:7890" spellCheck={false} />} />
       </SettingsGroup>
-
       <SettingsGroup title="生成参数">
-        <NumberRow
-          title="默认上下文（token）"
-          description="上游未下发 context_window 时使用"
-          value={generation.contextWindow}
-          min={1000}
-          max={4000000}
-          step={1000}
-          onCommit={(contextWindow) => { void settings.setField('generation', { ...generation, contextWindow }); }}
-        />
-        <NumberRow
-          title="输出上限（token）"
-          description="0 表示不带 max_tokens"
-          value={generation.maxOutputTokens}
-          min={0}
-          max={1000000}
-          step={512}
-          onCommit={(maxOutputTokens) => { void settings.setField('generation', { ...generation, maxOutputTokens }); }}
-        />
-        <SettingsRow
-          title="默认思考档位"
-          sub
-          description="调用方没指定时用；留空沿用上游默认"
-          control={(
-            <Select
-              value={generation.defaultEffort ?? ''}
-              onChange={(event) => { void settings.setField('generation', { ...generation, defaultEffort: event.target.value }); }}
-            >
-              <option value="">沿用上游</option>
-              <option value="minimal">极轻</option>
-              <option value="low">轻</option>
-              <option value="medium">中</option>
-              <option value="high">高</option>
-              <option value="xhigh">超高</option>
-            </Select>
-          )}
-        />
-        <SettingsRow
-          title="允许下发思考档位"
-          sub
-          description="按模型 params.raccoon_thinking 决定，档位以 raccoon_thinking_level 下发"
-          control={(
-            <Switch
-              checked={reasoning.enabled !== false}
-              onChange={(enabled) => { void settings.setField('reasoning', { ...reasoning, enabled }); }}
-            />
-          )}
-        />
+        <NumberRow title="默认上下文（token）" value={generation.contextWindow} min={1000} max={4000000} step={1000} onCommit={(contextWindow) => { void settings.setField('generation', { ...generation, contextWindow }); }} />
+        <NumberRow title="输出上限（token）" value={generation.maxOutputTokens} min={0} max={1000000} step={512} onCommit={(maxOutputTokens) => { void settings.setField('generation', { ...generation, maxOutputTokens }); }} />
+        <SettingsRow title="默认思考档位" sub control={<Select value={generation.defaultEffort ?? ''} onChange={(event) => { void settings.setField('generation', { ...generation, defaultEffort: event.target.value }); }}><option value="">沿用上游</option><option value="low">轻</option><option value="medium">中</option><option value="high">高</option></Select>} />
+        <SettingsRow title="允许下发思考档位" sub control={<Switch checked={reasoning.enabled !== false} onChange={(enabled) => { void settings.setField('reasoning', { ...reasoning, enabled }); }} />} />
       </SettingsGroup>
-
       <SettingsGroup title="图片预算">
-        <NumberRow
-          title="最多图片张数"
-          value={images.maxImages}
-          min={0}
-          max={32}
-          onCommit={(maxImages) => { void settings.setField('images', { ...images, maxImages }); }}
-        />
-        <NumberRow
-          title="单张字节上限"
-          value={images.maxPerImageBytes}
-          min={1024}
-          max={67108864}
-          step={1024}
-          onCommit={(maxPerImageBytes) => { void settings.setField('images', { ...images, maxPerImageBytes }); }}
-        />
-        <NumberRow
-          title="单次请求总字节"
-          value={images.maxTotalBytes}
-          min={1024}
-          max={268435456}
-          step={1024}
-          onCommit={(maxTotalBytes) => { void settings.setField('images', { ...images, maxTotalBytes }); }}
-        />
+        <NumberRow title="最多图片张数" value={images.maxImages} min={0} max={32} onCommit={(maxImages) => { void settings.setField('images', { ...images, maxImages }); }} />
+        <NumberRow title="单张字节上限" value={images.maxPerImageBytes} min={1024} max={67108864} onCommit={(maxPerImageBytes) => { void settings.setField('images', { ...images, maxPerImageBytes }); }} />
+        <NumberRow title="单次请求总字节" value={images.maxTotalBytes} min={1024} max={268435456} onCommit={(maxTotalBytes) => { void settings.setField('images', { ...images, maxTotalBytes }); }} />
       </SettingsGroup>
-
       <SettingsGroup title="重试与节流">
-        <NumberRow
-          title="额外重试次数"
-          value={retry.maxAttempts}
-          min={0}
-          max={8}
-          onCommit={(maxAttempts) => { void settings.setField('retry', { ...retry, maxAttempts }); }}
-        />
-        <NumberRow
-          title="退避基数（毫秒）"
-          value={retry.baseMs}
-          min={0}
-          max={60000}
-          step={100}
-          onCommit={(baseMs) => { void settings.setField('retry', { ...retry, baseMs }); }}
-        />
-        <NumberRow
-          title="请求最小间隔（毫秒）"
-          description="0 = 关闭"
-          value={pacing.minIntervalMs}
-          min={0}
-          max={600000}
-          step={500}
-          onCommit={(minIntervalMs) => { void settings.setField('pacing', { ...pacing, minIntervalMs, enabled: minIntervalMs > 0 }); }}
-        />
+        <NumberRow title="额外重试次数" value={retry.maxAttempts} min={0} max={8} onCommit={(maxAttempts) => { void settings.setField('retry', { ...retry, maxAttempts }); }} />
+        <NumberRow title="退避基数（毫秒）" value={retry.baseMs} min={0} max={60000} onCommit={(baseMs) => { void settings.setField('retry', { ...retry, baseMs }); }} />
+        <NumberRow title="请求最小间隔（毫秒）" description="0 = 关闭" value={pacing.minIntervalMs} min={0} max={600000} onCommit={(minIntervalMs) => { void settings.setField('pacing', { ...pacing, minIntervalMs, enabled: minIntervalMs > 0 }); }} />
       </SettingsGroup>
-
       <SettingsGroup title="超时与目录">
-        <NumberRow
-          title="等待响应头（毫秒）"
-          value={timeouts.headerMs}
-          min={1000}
-          max={600000}
-          step={500}
-          onCommit={(headerMs) => { void settings.setField('timeouts', { ...timeouts, headerMs }); }}
-        />
-        <NumberRow
-          title="流空闲（毫秒）"
-          value={timeouts.idleMs}
-          min={1000}
-          max={1800000}
-          step={1000}
-          onCommit={(idleMs) => { void settings.setField('timeouts', { ...timeouts, idleMs }); }}
-        />
-        <NumberRow
-          title="单次请求总时长（毫秒）"
-          value={timeouts.totalMs}
-          min={1000}
-          max={7200000}
-          step={1000}
-          onCommit={(totalMs) => { void settings.setField('timeouts', { ...timeouts, totalMs }); }}
-        />
-        <NumberRow
-          title="目录缓存（毫秒）"
-          value={catalog.ttlMs}
-          min={0}
-          max={86400000}
-          step={10000}
-          onCommit={(ttlMs) => { void settings.setField('catalog', { ...catalog, ttlMs }); }}
-        />
+        <NumberRow title="等待响应头（毫秒）" value={timeouts.headerMs} min={1000} max={600000} onCommit={(headerMs) => { void settings.setField('timeouts', { ...timeouts, headerMs }); }} />
+        <NumberRow title="流空闲（毫秒）" value={timeouts.idleMs} min={1000} max={1800000} onCommit={(idleMs) => { void settings.setField('timeouts', { ...timeouts, idleMs }); }} />
+        <NumberRow title="单次请求总时长（毫秒）" value={timeouts.totalMs} min={1000} max={7200000} onCommit={(totalMs) => { void settings.setField('timeouts', { ...timeouts, totalMs }); }} />
+        <NumberRow title="目录缓存（毫秒）" value={catalog.ttlMs} min={0} max={86400000} onCommit={(ttlMs) => { void settings.setField('catalog', { ...catalog, ttlMs }); }} />
       </SettingsGroup>
-
       <SettingsGroup title="面板与调试">
-        <SettingsRow
-          title="输入框积分胶囊"
-          sub
-          description="只在选中 小浣熊 模型的会话里显示"
-          control={(
-            <Switch
-              checked={panel.showQuotaPill !== false}
-              onChange={(showQuotaPill) => { void settings.setField('panel', { ...panel, showQuotaPill }); }}
-            />
-          )}
-        />
-        <NumberRow
-          title="积分刷新间隔（分钟）"
-          value={panel.quotaRefreshMinutes}
-          min={0}
-          max={1440}
-          onCommit={(quotaRefreshMinutes) => { void settings.setField('panel', { ...panel, quotaRefreshMinutes }); }}
-        />
-        <NumberRow
-          title="低积分提醒阈值"
-          value={panel.lowPointsThreshold}
-          min={0}
-          max={1000000}
-          step={10}
-          onCommit={(lowPointsThreshold) => { void settings.setField('panel', { ...panel, lowPointsThreshold }); }}
-        />
-        <SettingsRow
-          title="打印每次请求日志"
-          sub
-          control={(
-            <Switch
-              checked={debug.logRequests === true}
-              onChange={(logRequests) => { void settings.setField('debug', { ...debug, logRequests }); }}
-            />
-          )}
-        />
-      </SettingsGroup>
-    </Stack>
-  );
-}
-
-function ActivitiesTab({ state, reload }) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [taskReport, setTaskReport] = useState([]);
-  const [captchaParam, setCaptchaParam] = useState('');
-  const [calendar, setCalendar] = useState(null);
-  const [checkinResult, setCheckinResult] = useState('');
-  const allClaimed = (data?.tasks?.newUserTasks ?? []).every((task) => task.status === 'completed');
-  const load = useCallback(async () => {
-    setBusy(true);
-    try {
-      setData(await api('/activities'));
-      setError('');
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-  const loadCalendar = useCallback(async () => {
-    try { setCalendar(await api('/checkin/calendar')); } catch { /* 忽略 */ }
-  }, []);
-
-  useEffect(() => { void load(); void loadCalendar(); }, [load, loadCalendar]);
-
-  const doCheckin = useCallback(async () => {
-    setBusy(true);
-    setCheckinResult('');
-    try {
-      const out = await api('/checkin/run', { method: 'POST', body: {} });
-      setCheckinResult(out.status === 'success' ? `打卡成功${out.message ? ` · ${out.message}` : ''}` : `未计入：${out.status} · ${out.message ?? ''}`);
-      setCalendar(out.calendar ?? null);
-      await load();
-    } catch (e) {
-      setCheckinResult(`打卡失败：${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  }, [load]);
-
-  const claimWithCaptcha = useCallback(async () => {
-    setBusy(true);
-    try {
-      const out = await api('/tasks/claim-daily', { method: 'POST', body: { captchaParam } });
-      const rows = (out.results ?? []).map((row) => {
-        const account = (state?.accounts ?? []).find((a) => a.id === row.id);
-        return { id: row.id, name: account?.name, text: `${row.status}${row.points ? ` · ${row.points} 分` : ''}${row.message ? ` · ${row.message}` : ''}` };
-      });
-      setTaskReport(rows);
-      await load();
-      await reload();
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  }, [captchaParam, state, load, reload]);
-
-  const runTasks = useCallback(async () => {
-    setBusy(true);
-    try {
-      const out = await api('/tasks/run', { method: 'POST', body: {} });
-      const rows = (out.results ?? []).map((row) => {
-        const account = (state?.accounts ?? []).find((a) => a.id === row.id);
-        const daily = row.daily?.status === 'claimed' ? '签到已领'
-          : row.daily?.status === 'need-captcha' ? '签到需验证码'
-            : row.daily?.status ?? '';
-        return { id: row.id, name: account?.name, text: `${(row.steps ?? []).join(' · ')}${daily ? ` · ${daily}` : ''}` };
-      });
-      setTaskReport(rows);
-      await load();
-      await reload();
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  }, [state, load, reload]);
-
-  const TASK_LABEL = { register_pack: '注册礼包', desktop_login: '桌面端登录', mobile_login: '移动端登录' };
-  const checkin = data?.checkin;
-  const invite = data?.tasks?.invite;
-
-  return (
-    <Stack gap="0.9rem">
-      <SettingsGroup title="冬日打卡（社区活动）">
-        <SettingsRow
-          title="今日打卡"
-          sub
-          description={calendar === null
-              ? '还没读取打卡状态'
-              : calendar.done
-                ? `今天已打卡 · 连续 ${calendar.consecutiveDays} 天`
-                : `${calendar.date} 可打卡 · 连续 ${calendar.consecutiveDays} 天 · 补签 ${calendar.makeupUsed}/${calendar.makeupLimit}`}
-          control={(
-            <Row gap="0.4rem" wrap>
-              <Button size="sm" variant="ghost" loading={busy} onClick={() => { void load(); }}>刷新</Button>
-              <Button size="sm" variant="primary" loading={busy} onClick={() => { void doCheckin(); }}>
-                {calendar?.done ? '再跑一次' : '一键打卡'}
-              </Button>
-            </Row>
-          )}
-        />
-        {checkinResult !== '' ? (
-          <Notice kind={checkinResult.startsWith('打卡成功') ? 'ok' : 'warn'} title={checkinResult} />
-        ) : null}
-        <SettingsRow
-          title="它是怎么打的"
-          sub
-          description="官方「2026-winter 冬日打卡」要求用桌面端跑一次当天活动案例并登记本地 turn。插件会用活动原始提示词跑一次真实对话、登记 turn，再结算；上游若判定需要桌面端真实会话，会如实报 ineligible。"
-          control={<Text size="sm" mono>{calendar?.cycleStart ?? ''}~{calendar?.cycleEnd ?? ''}</Text>}
-        />
-      </SettingsGroup>
-
-      <SettingsGroup title="积分每日签到">
-        <SettingsRow
-          title="每日签到"
-          sub
-          description={checkin === null || checkin === undefined
-            ? '未取到签到状态'
-            : `${checkin.claimable ? '今天还没领（' + checkin.points + ' 分）' : '今天已领 / 不可领'}${checkin.businessDate ? ' · ' + checkin.businessDate : ''}`}
-          note="官方签到要过阿里云验证码，插件不代点；点右边去官网签到。"
-          noteTone="muted"
-          control={(
-            <Button size="sm" variant="ghost" onClick={() => globalThis.open?.('https://xiaohuanxiong.com/points', '_blank', 'noopener')}>
-              去官网签到
-            </Button>
-          )}
-        />
-        <SettingsRow
-          title="一键完成任务"
-          sub
-          description="幂等跑一遍：桌面端登录奖励、移动端登录奖励、刷新签到资格，并尝试领每日签到（要过阿里云验证码，接口领不了会标出来）。"
-          control={(
-            <Button size="sm" variant="primary" loading={busy} onClick={() => { void runTasks(); }}>
-              一键完成
-            </Button>
-          )}
-        />
-        <SettingsRow
-          title="用验证码参数领取签到"
-          sub
-          layout="block"
-          description="官方要阿里云滑块验证码。若你在别处拿到了 captcha_param（例如自己过码），贴进来可以对当前账号补领一次。"
-          control={(
-            <Row gap="0.4rem" wrap>
-              <TextInput
-                value={captchaParam}
-                placeholder="captcha_param"
-                spellCheck={false}
-                onChange={(event) => setCaptchaParam(event.target.value)}
-                style={{ minWidth: '16rem' }}
-              />
-              <Button size="sm" variant="subtle" loading={busy} disabled={captchaParam.trim() === ''} onClick={() => { void claimWithCaptcha(); }}>
-                提交领取
-              </Button>
-            </Row>
-          )}
-        />
-        {taskReport.length > 0 ? (
-          <SettingsRow
-            title="任务结果"
-            sub
-            layout="block"
-            control={(
-              <Stack gap="0.3rem">
-                {taskReport.map((row) => (
-                  <KeyValueRow key={row.id} label={row.name || row.id} value={row.text} />
-                ))}
-              </Stack>
-            )}
-          />
-        ) : null}
-        <SettingsRow
-          title="新手任务"
-          sub
-          description={allClaimed ? '全部已完成（注册礼包 / 桌面端登录 / 移动端登录奖励都已领过）' : '有未完成任务，可在官网或客户端里完成'}
-          control={<Button size="sm" variant="subtle" loading={busy} onClick={() => { void load(); }}>刷新</Button>}
-        />
-        {(data?.tasks?.newUserTasks ?? []).length > 0 ? (
-          <SettingsRow
-            title="任务明细"
-            sub
-            layout="block"
-            control={(
-              <Grid gap="0.4rem" minColumn="9rem">
-                {(data.tasks.newUserTasks).map((task) => (
-                  <KeyValueRow
-                    key={task.key}
-                    label={TASK_LABEL[task.key] ?? task.key}
-                    value={task.status === 'completed' ? '已完成' : task.status}
-                  />
-                ))}
-              </Grid>
-            )}
-          />
-        ) : null}
-        {invite ? (
-          <SettingsRow
-            title="邀请好友"
-            sub
-            description={`每邀 1 人 +${invite.rewardPerInvite} 分 · 已邀请 ${invite.invitedCount} 人 · 还剩 ${invite.remainingSlots} 个名额`}
-            note={invite.code ? `邀请码：${invite.code}` : undefined}
-            control={(
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={!invite.code}
-                onClick={() => { void navigator.clipboard?.writeText(invite.code).catch(() => null); }}
-              >
-                复制邀请码
-              </Button>
-            )}
-          />
-        ) : null}
-      </SettingsGroup>
-
-      <SettingsGroup title="诊断">
-        <SettingsRow
-          title="账号池"
-          sub
-          description={state?.pool?.poolEnabled === false ? '已关闭自动选号（固定用当前选用）' : '自动选号已开启'}
-          control={(
-            <Text size="sm" mono>{state?.accounts?.length ?? 0} 个账号 / {state?.models?.length ?? 0} 个模型</Text>
-          )}
-        />
-        <SettingsRow
-          title="本次会用的账号"
-          sub
-          description={state?.effective?.reason ?? '—'}
-          control={<Text size="sm" mono>{state?.effective?.id ?? '无'}</Text>}
-        />
-        <SettingsRow
-          title="最近一次自动换号"
-          sub
-          description={state?.lastFailover
-            ? `${state.lastFailover.reason}（${formatTimeAgo((state.lastFailover.at ?? 0) * 1000)}）`
-            : '还没有发生过换号'}
-          control={<Text size="sm" mono>{state?.lastFailover ? `${state.lastFailover.fromId} → ${state.lastFailover.toId}` : '—'}</Text>}
-        />
-        <SettingsRow
-          title="桌面端凭据"
-          sub
-          description={state?.desktop?.detected ? `已探测到 ${state.desktop.path}` : (state?.desktop?.reason ?? '未探测到')}
-          control={<Text size="sm" mono>{state?.version ? `v${state.version}` : '—'}</Text>}
-        />
-        <SettingsRow
-          title="最近同步"
-          sub
-          description={formatTimeAgo(state?.lastSyncAt)}
-          control={<Button size="sm" variant="ghost" loading={busy} onClick={() => { void reload({ force: true }); void load(); }}>重新拉取</Button>}
-        />
-        {error !== '' ? <Notice kind="error" title={`活动信息读取失败：${error}`} /> : null}
+        <SettingsRow title="输入框积分胶囊" sub control={<Switch checked={panel.showQuotaPill !== false} onChange={(showQuotaPill) => { void settings.setField('panel', { ...panel, showQuotaPill }); }} />} />
+        <NumberRow title="积分刷新间隔（分钟）" value={panel.quotaRefreshMinutes} min={0} max={1440} onCommit={(quotaRefreshMinutes) => { void settings.setField('panel', { ...panel, quotaRefreshMinutes }); }} />
+        <NumberRow title="低积分提醒阈值" value={panel.lowPointsThreshold} min={0} max={1000000} onCommit={(lowPointsThreshold) => { void settings.setField('panel', { ...panel, lowPointsThreshold }); }} />
+        <SettingsRow title="打印每次请求日志" sub control={<Switch checked={debug.logRequests === true} onChange={(logRequests) => { void settings.setField('debug', { ...debug, logRequests }); }} />} />
       </SettingsGroup>
     </Stack>
   );
@@ -1280,74 +1684,148 @@ function ActivitiesTab({ state, reload }) {
 function RaccoonSettingsPage(props) {
   const form = 'form' in props ? props.form : undefined;
   const readOnly = form ? !form.state.writable : false;
-  const source = useMemo(() => ({ ...DEFAULTS, ...(form?.state.value ?? {}) }), [form?.state.value]);
+  const [remoteCfg, setRemoteCfg] = useState(null);
+  const reloadConfig = useCallback(async () => {
+    try {
+      const out = await api('/config');
+      if (out?.value && typeof out.value === 'object') setRemoteCfg(out.value);
+    } catch {
+      // 宿主未升级到新 /config 接口时退回 form.state.value
+    }
+  }, []);
+  useEffect(() => { void reloadConfig(); }, [reloadConfig]);
+  const source = useMemo(() => ({
+    ...DEFAULTS,
+    ...(form?.state.value ?? {}),
+    ...(remoteCfg ?? {}),
+    catalog: { ...DEFAULTS.catalog, ...(form?.state.value?.catalog ?? {}), ...(remoteCfg?.catalog ?? {}) },
+  }), [form?.state.value, remoteCfg]);
   const settings = useOptimisticSettings({
     source,
-    revision: form?.state.revision,
-    onCommit: (patch) => (form ? commitDshConfigForm(form, patch) : Promise.resolve(true)),
+    revision: remoteCfg ? JSON.stringify(remoteCfg.catalog ?? {}) : form?.state.revision,
+    onCommit: async (patch) => {
+      try {
+        const out = await api('/config', { method: 'POST', body: { patch } });
+        if (out?.ok === false) return false;
+        if (out?.value && typeof out.value === 'object') setRemoteCfg(out.value);
+        return true;
+      } catch (err) {
+        // 回退到 props.form（如果可用）
+        if (form) return commitDshConfigForm(form, patch);
+        throw err;
+      }
+    },
   });
 
   const { state, error, loading, reload } = useGatewayState();
-  const [busyAction, setBusyAction] = useState('');
+  const [busyMap, setBusyMap] = useState({});
   const [notice, setNotice] = useState(null);
   const [tab, setTab] = useState('accounts');
+  const [overviewMap, setOverviewMap] = useState({});
+  const [overviewLoading, setOverviewLoading] = useState(false);
 
-  const onAction = useCallback(async (account, action) => {
-    setBusyAction(action === 'enable' || action === 'disable' ? 'toggle' : action);
+  const setBusy = useCallback((key, value, extra) => {
+    setBusyMap((prev) => ({ ...prev, [key]: value, ...(extra || {}) }));
+  }, []);
+
+  const refreshOverview = useCallback(async () => {
+    setOverviewLoading(true);
+    try {
+      const out = await api('/checkin/overview?activityCode=2026-winter');
+      const map = {};
+      for (const row of out.accounts || []) map[row.id] = row;
+      setOverviewMap(map);
+    } catch {
+      // 概览接口未就绪（如宿主尚未重启到新代码）时不影响账号主界面
+    } finally {
+      setOverviewLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (state) void refreshOverview();
+  }, [Boolean(state), refreshOverview]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const onAccountAction = useCallback(async (account, action) => {
+    if (action === '__noop') return null;
+    const actionKey = action === 'enable' || action === 'disable' ? 'toggle' : action;
+    setBusy(`${account.id}:${actionKey}`, true);
     setNotice(null);
     try {
       if (action === 'select') {
         await api('/pool', { method: 'POST', body: { selectedId: account.id, enabled: false } });
-        setNotice({ kind: 'ok', text: `已把 ${account.name || account.uid} 设为当前选用（账号池已关闭）` });
+        setNotice({ kind: 'ok', text: `已固定使用「${accountIdentityLabel(account)}」` });
         await reload();
-        setBusyAction('');
-        return;
+        return null;
       }
-      await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action } });
-      const label = {
-        quota: '查积分', refresh: '刷新令牌', heartbeat: '设备心跳', models: '刷新模型', test: '测试',
-        'mobile-grant': '领移动端奖励', enable: '启用', disable: '停用', remove: '删除',
-      }[action] ?? action;
-      setNotice({ kind: 'ok', text: `${account.name || account.uid} ${label}完成` });
+      const out = await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action } });
+      if (action === 'remove') setNotice({ kind: 'ok', text: `已删除账号 ${accountIdentityLabel(account)}` });
+      else if (action === 'test') setNotice({ kind: out.ok ? 'ok' : 'warn', text: `${accountIdentityLabel(account)} 测试：${out.probe?.outcome === 'ok' ? `可用（${out.probe.latencyMs ?? 0}ms）` : (out.probe?.message || out.message || '未通过')}` });
+      else setNotice({ kind: 'ok', text: `${accountIdentityLabel(account)} 操作完成` });
       await reload({ force: true });
+      return out;
     } catch (e) {
-      setNotice({ kind: 'error', text: `操作失败：${errText(e)}` });
+      setNotice({ kind: 'error', text: `${accountIdentityLabel(account)} 操作失败：${errText(e)}` });
+      return null;
     } finally {
-      setBusyAction('');
+      setBusy(`${account.id}:${actionKey}`, false);
     }
-  }, [reload]);
+  }, [reload, setBusy]);
 
-  const onLoggedIn = useCallback(async () => {
-    setNotice({ kind: 'ok', text: '账号已保存' });
-    await reload({ force: true });
-  }, [reload]);
-
-  const onBatchCheckin = useCallback(async () => {
-    setBusyAction('__checkin');
+  const busyBatchRef = useRef(false);
+  const onBatchRun = useCallback(async (ids, _label, mode = 'checkin') => {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    const key = mode === 'test' ? '__batchTest' : '__batchCheckin';
+    if (busyBatchRef.current) return;
+    busyBatchRef.current = true;
+    setBusy(key, true, {
+      ...(mode !== 'test' && ids.length === 1 ? { __rowCheckinId: ids[0] } : {}),
+      __progressText: `正在处理 ${ids.length} 个账号（${ids.map((id) => {
+      const a = state?.accounts?.find((x) => x.id === id);
+      return a ? accountIdentityLabel(a) : id;
+    }).join('、')}）…` });
+    setNotice(null);
     try {
-      const ids = (state?.accounts ?? []).map((account) => account.id);
-      const out = await api('/accounts/batch', { method: 'POST', body: { ids, action: 'checkin' } });
-      const rows = out.results ?? [];
-      const claimable = rows.filter((row) => row.claimable === true).length;
-      setNotice({ kind: claimable > 0 ? 'warn' : 'ok', text: `签到状态：${rows.length} 个账号，${claimable} 个今天可领（官方需验证码，去官网领取）` });
+      if (mode === 'test') {
+        const results = [];
+        for (const id of ids) {
+          const a = state?.accounts?.find((x) => x.id === id);
+          const out = await api(`/account/${encodeURIComponent(id)}`, { method: 'POST', body: { action: 'test' } });
+          results.push(`${a ? accountIdentityLabel(a) : id}：${out.probe?.outcome === 'ok' ? '可用' : (out.probe?.message || '失败')}`);
+        }
+        setNotice({ kind: 'ok', text: results.join('\n') });
+      } else {
+        // 使用 /checkin/desktop-auto 由后端按账号逐个切桌面执行，边等边给明确提示
+        if (ids.length > 1 && typeof globalThis.confirm === 'function') {
+          const ok = globalThis.confirm(`即将为 ${ids.length} 个勾选账号逐个执行社区打卡。\n\n打卡期间插件会自动把桌面客户端临时切到对应账号（每个约 1~2 分钟），完成后自动恢复你原来的桌面账号。现在开始吗？`);
+          if (!ok) { busyBatchRef.current = false; setBusy(key, false, { __progressText: '' }); return; }
+        }
+        setBusy(key, true, { ...(ids.length === 1 ? { __rowCheckinId: ids[0] } : {}), __progressText: `正在对 ${ids.length} 个勾选账号逐个执行签到/打卡（每个账号约需 1~3 分钟，期间桌面客户端会短暂切换登录账号）…` });
+        const out = await api('/checkin/desktop-auto', { method: 'POST', body: { accountIds: ids, includeDaily: true, force: true } });
+        const lines = (out.results ?? []).map((r) => {
+          const parts = [];
+          if (r.community) parts.push(r.community.ok ? (r.community.already ? '社区已打卡' : '社区打卡成功') : `社区未成功：${r.community.message}`);
+          if (r.daily) parts.push(r.daily.status === 'claimed' ? '积分已领' : r.daily.message);
+          return `${r.label}：${parts.join('；')}`;
+        });
+        setNotice({ kind: out.ok ? 'ok' : 'warn', text: lines.length ? lines.join('\n') : (out.reason || '没有需要执行的账号') });
+      }
+      await reload({ force: true });
+      await refreshOverview();
+    } catch (e) {
+      setNotice({ kind: 'error', text: `批量操作失败：${errText(e)}` });
+    } finally {
+      busyBatchRef.current = false;
+      setBusy(key, false, { __progressText: '', __rowCheckinId: '' });
+    }
+  }, [reload, refreshOverview, setBusy, state]);
+
+  const onTogglePool = useCallback(async (account, checked) => {
+    try {
+      await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action: checked ? 'in-pool' : 'out-pool' } });
       await reload();
     } catch (e) {
-      setNotice({ kind: 'error', text: `批量签到失败：${errText(e)}` });
-    } finally {
-      setBusyAction('');
-    }
-  }, [state, reload]);
-
-  const onKeepAlive = useCallback(async () => {
-    setBusyAction('__keepalive');
-    try {
-      const out = await api('/keepalive/run', { method: 'POST' });
-      setNotice({ kind: out.failed > 0 ? 'warn' : 'ok', text: `保活完成：成功 ${out.ok}/${out.total}${out.failed > 0 ? `，失败 ${out.failed}` : ''}` });
-      await reload();
-    } catch (e) {
-      setNotice({ kind: 'error', text: `保活失败：${errText(e)}` });
-    } finally {
-      setBusyAction('');
+      setNotice({ kind: 'error', text: `更新参与账号池失败：${errText(e)}` });
     }
   }, [reload]);
 
@@ -1360,48 +1838,27 @@ function RaccoonSettingsPage(props) {
     }
   }, [reload]);
 
-  const onAdoptDesktop = useCallback(async () => {
-    setBusyAction('__adopt');
+  const onKeepAlive = useCallback(async () => {
+    setBusy('__keepalive', true);
     try {
-      const out = await api('/accounts/adopt-desktop', { method: 'POST' });
-      setNotice({ kind: 'ok', text: `已从桌面端导入 ${out.account?.name ?? ''}` });
-      await reload({ force: true });
+      const out = await api('/keepalive/run', { method: 'POST' });
+      setNotice({ kind: out.failed > 0 ? 'warn' : 'ok', text: `保活完成：成功 ${out.ok}/${out.total}${out.failed > 0 ? `，失败 ${out.failed}` : ''}` });
+      await reload();
     } catch (e) {
-      setNotice({ kind: 'error', text: `桌面端导入失败：${errText(e)}` });
+      setNotice({ kind: 'error', text: `保活失败：${errText(e)}` });
     } finally {
-      setBusyAction('');
+      setBusy('__keepalive', false);
     }
-  }, [reload]);
-
-  const onExport = useCallback(async () => {
-    setBusyAction('__export');
-    try {
-      const out = await api('/accounts/export', { method: 'POST', body: {} });
-      setNotice({ kind: 'ok', text: `已导出 ${out.count} 个账号到 ${out.path}` });
-    } catch (e) {
-      setNotice({ kind: 'error', text: `导出失败：${errText(e)}` });
-    } finally {
-      setBusyAction('');
-    }
-  }, []);
-
-  const onImport = useCallback(async (text, setResult) => {
-    setBusyAction('__import');
-    try {
-      const out = await api('/accounts/import', { method: 'POST', body: { text } });
-      const ok = out.imported?.length ?? 0;
-      const bad = out.failed?.length ?? 0;
-      setResult(`导入成功 ${ok} 个${bad > 0 ? `，失败 ${bad} 个：${out.failed.map((f) => f.message).join('；')}` : ''}`);
-      await reload({ force: true });
-    } catch (e) {
-      setResult(`导入失败：${errText(e)}`);
-    } finally {
-      setBusyAction('');
-    }
-  }, [reload]);
+  }, [reload, setBusy]);
 
   return (
-    <SettingsPage title="商汤小浣熊" description="直连小浣熊官方接口，登录与账号都在插件里" readOnly={readOnly}>
+    <SettingsPage title="商汤小浣熊" description="直连小浣熊官方接口；账号、签到与打卡均按手机号/备注逐账号管理" readOnly={readOnly} className="rc-wrap">
+      <RcStyles />
+      {notice ? (
+        <div style={{ marginBottom: '0.6rem' }}>
+          <Notice kind={notice.kind} title={<span style={{ whiteSpace: 'pre-line' }}>{notice.text}</span>} dismissible onDismiss={() => setNotice(null)} />
+        </div>
+      ) : null}
       <SettingsTabs
         value={tab}
         onChange={setTab}
@@ -1409,43 +1866,39 @@ function RaccoonSettingsPage(props) {
         tabs={[
           {
             id: 'accounts',
-            label: state?.accounts?.length ? `账号与额度 (${state.accounts.length})` : '账号与额度',
+            label: state?.accounts?.length ? `账号 (${state.accounts.length})` : '账号',
             content: (
               <AccountsTab
+                settings={settings}
                 state={state}
                 error={error}
                 loading={loading}
                 reload={reload}
-                busyAction={busyAction}
-                onAction={onAction}
-                settings={settings}
-                notice={notice}
-                onLoggedIn={onLoggedIn}
+                busyMap={busyMap}
+                onAccountAction={onAccountAction}
+                onBatchRun={onBatchRun}
+                onTogglePool={onTogglePool}
                 onPool={onPool}
                 onKeepAlive={onKeepAlive}
-                onBatchCheckin={onBatchCheckin}
-                onAdoptDesktop={onAdoptDesktop}
-                onExport={onExport}
-                onImport={onImport}
+                notice={notice}
+                setNotice={setNotice}
+                setBusyMap={setBusyMap}
+                overviewMap={overviewMap}
+                onRefreshOverview={refreshOverview}
+                overviewLoading={overviewLoading}
               />
             ),
           },
           {
-            id: 'login',
-            label: '登录',
-            content: (
-              <Stack gap="0.9rem">
-                <LoginSection state={state} onLoggedIn={onLoggedIn} />
-                <QrSection onLoggedIn={onLoggedIn} />
-              </Stack>
-            ),
+            id: 'checkin',
+            label: '签到打卡',
+            content: <CheckinTab state={state} reload={reload} settings={settings} setNotice={setNotice} />,
           },
           {
             id: 'models',
             label: state?.models?.length ? `模型 (${state.models.length})` : '模型',
-            content: <ModelsTab settings={settings} state={state} reload={reload} loading={loading} />,
+            content: <ModelsTab settings={settings} state={state} reload={reload} loading={loading} setNotice={setNotice} />,
           },
-          { id: 'activities', label: '活动与诊断', content: <ActivitiesTab state={state} reload={reload} /> },
           { id: 'advanced', label: '高级设置', content: <AdvancedTab settings={settings} /> },
         ]}
       />
@@ -1466,7 +1919,7 @@ function RaccoonQuotaView({ state, loading, model, onRefresh }) {
       title={currentModel ? `商汤小浣熊 · ${currentModel.name}` : '商汤小浣熊积分'}
       percent={null}
       miniBars={[]}
-      tone={accounts.length === 0 ? 'idle' : (average < lowBelow ? 'warn' : 'ok')}
+      tone={accounts.length === 0 ? 'default' : (average < lowBelow ? 'warn' : 'ok')}
       stale={loading}
       unavailable={state === null && !loading}
       onRefresh={onRefresh}
@@ -1483,29 +1936,23 @@ function RaccoonQuotaView({ state, loading, model, onRefresh }) {
       {accounts.slice(0, 8).map((account) => (
         <PopoverItem
           key={account.id}
-          description={`${accountStatus(account).label}${state?.pool?.selectedId === account.id ? ' · 当前选用' : ''}`}
+          description={`${account.phone ? `${account.phone} · ` : ''}${accountStatus(account).label}`}
           onClick={() => {
             void (async () => {
               try {
                 await api('/pool', { method: 'POST', body: { selectedId: account.id, enabled: false } });
                 await onRefresh();
-              } catch {
-                /* 切换失败保持原状 */
-              }
+              } catch { /* 切换失败保持原状 */ }
             })();
           }}
         >
-          {account.name || account.uid}：{formatPoints(account.quota?.balance)}
+          {(account.remark ? `${account.remark} · ` : '') + (account.name || account.phone || account.uid)}：{formatPoints(account.quota?.balance)}
         </PopoverItem>
       ))}
     </ComposerQuotaPill>
   );
 }
 
-/**
- * 积分胶囊门控：只有当前会话选的模型属于本插件（provider `raccoon`）才渲染。
- * 读宿主 `modelSelection` 投影（next 优先 lastUsed），非小浣熊会话不挂组件、不发请求。
- */
 const NO_PROJECTION = () => null;
 
 function RaccoonQuotaGate(props) {

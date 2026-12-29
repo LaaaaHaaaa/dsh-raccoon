@@ -83,7 +83,7 @@
   },
   "scripts": {
     "build:client": "node tools/build-client.mjs",
-    "test": "node test/validate.mjs && node test/config-mock.mjs && node test/upstream-mock.mjs && node test/http-mock.mjs && node test/translate-mock.mjs && node test/catalog-mock.mjs && node test/accounts-mock.mjs && node test/auth-mock.mjs && node test/adapter-mock.mjs && node test/protocol-conformance.mjs && node test/routes-mock.mjs && node test/index-mock.mjs && node test/client-sandbox.mjs && node test/ui-render.mjs"
+    "test": "node test/validate.mjs && node test/config-mock.mjs && node test/upstream-mock.mjs && node test/http-mock.mjs && node test/translate-mock.mjs && node test/catalog-mock.mjs && node test/accounts-mock.mjs && node test/auth-mock.mjs && node test/adapter-mock.mjs && node test/protocol-conformance.mjs && node test/auto-checkin.mjs && node test/routes-mock.mjs && node test/index-mock.mjs && node test/client-sandbox.mjs && node test/ui-render.mjs"
   },
   "license": "MIT",
   "dependencies": {

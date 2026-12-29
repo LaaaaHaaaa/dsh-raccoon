@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { PROVIDER_ID, ROUTE_PREFIX } from './config.js';
 import { UPSTREAM_CODE, UpstreamError, redact } from './http.js';
 import { ENDPOINTS, agentHeaders, formatSessionId, mobileGrantHeaders, newTurnId } from './upstream.js';
+import { runCommunityCheckinForAccount, runDailyClaimForAccount } from './auto-checkin.js';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const READ_BODY_TIMEOUT_MS = 15_000;
@@ -84,6 +85,20 @@ function isOwnerPeer(peer) {
   return peer?.principal?.kind === 'owner';
 }
 
+/** 把嵌套 patch 摊平成官方 settings.mutate 的 path ops。 */
+export function flattenPatchOps(patch, prefix = []) {
+  const ops = [];
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    const path = [...prefix, key];
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      ops.push(...flattenPatchOps(value, path));
+    } else {
+      ops.push({ op: 'set', path, value });
+    }
+  }
+  return ops;
+}
+
 /** 用流式接口打一次最小请求（自检用）。 */
 async function probe({ upstream, pool, catalog, model, prompt, signal }) {
   const entry = model !== null
@@ -127,6 +142,19 @@ async function probe({ upstream, pool, catalog, model, prompt, signal }) {
 export function createRaccoonRoutesHandler(deps) {
   const { getConfig, upstream, pool, catalog, login, logger } = deps;
   let lastSyncAt = 0;
+  let lastPhoneBackfillAt = 0;
+
+  function backfillMissingPhones() {
+    if (Date.now() - lastPhoneBackfillAt < 5 * 60_000) return;
+    const missing = pool.list().filter((a) => !a.disabled && !a.phone);
+    if (missing.length === 0) return;
+    lastPhoneBackfillAt = Date.now();
+    void (async () => {
+      for (const account of missing) {
+        await pool.syncUserInfo(account.id).catch(() => undefined);
+      }
+    })();
+  }
 
   async function buildState({ refreshQuota = false } = {}) {
     const cfg = getConfig();
@@ -161,6 +189,8 @@ export function createRaccoonRoutesHandler(deps) {
         name: entry.name,
         description: entry.description,
         contextWindow: entry.contextWindow,
+        upstreamContextWindow: entry.upstreamContextWindow ?? entry.contextWindow,
+        disabled: (cfg.catalog.disabledModels ?? []).includes(entry.id),
         supportsImages: entry.supportsImages,
         supportsToolCall: entry.supportsToolCall,
         visible: entry.visible,
@@ -177,10 +207,16 @@ export function createRaccoonRoutesHandler(deps) {
       })(),
       version: deps.version ?? '',
       keepAlive: pool.keepAliveStatus(),
+      autoCheckin: deps.autoCheckin?.status?.() ?? null,
       quotaPill: cfg.enabled && cfg.panel.showQuotaPill,
       lowPointsThreshold: cfg.panel.lowPointsThreshold,
       autoSelect: cfg.accounts.autoSelect,
       catalogError: catalog.error()?.message ?? '',
+      catalogConfig: {
+        contextWindowOverride: cfg.catalog.contextWindowOverride ?? 0,
+        modelContextWindows: cfg.catalog.modelContextWindows ?? {},
+        modelEfforts: cfg.catalog.modelEfforts ?? {},
+      },
       lastSyncAt,
       login: { callbackPort: cfg.login.callbackPort, sessionTtlMinutes: cfg.login.sessionTtlMinutes },
     };
@@ -200,9 +236,51 @@ export function createRaccoonRoutesHandler(deps) {
     try {
       // 每次进路由都确保账号池已从凭据服务读过（进程刚起、或别的进程改过凭据）。
       await pool.load();
+      backfillMissingPhones();
       if (method === 'GET' && sub === '/state') {
         sendJson(res, 200, await buildState({ refreshQuota: queryOf(req.url).get('quota') === '1' }));
         return true;
+      }
+
+      // —— 插件配置读写（直接走 DSH settings 服务落盘 cordis.patch.yml，不依赖页面 form 注入） ——
+      if (sub === '/config') {
+        const settingsSvc = deps.getSettingsService ? deps.getSettingsService() : null;
+        if (!settingsSvc || typeof settingsSvc.describe !== 'function' || typeof settingsSvc.mutate !== 'function') {
+          sendJson(res, 503, { error: 'settings-unavailable', message: '宿主 settings 服务不可用' });
+          return true;
+        }
+        const ns = String(deps.settingsNamespace || 'llm-raccoon');
+        if (method === 'GET') {
+          const row = settingsSvc.describe({ redactSecrets: true }).find((d) => d.ns === ns) ?? null;
+          sendJson(res, 200, {
+            ns,
+            revision: row?.revision ?? 0,
+            value: { ...getConfig(), ...(row?.value ?? {}) },
+          });
+          return true;
+        }
+        if (method === 'POST' || method === 'PUT') {
+          const body = await readJsonBody(req);
+          const patch = body.patch && typeof body.patch === 'object' ? body.patch : {};
+          const ops = Array.isArray(body.ops) && body.ops.length > 0 ? body.ops : flattenPatchOps(patch);
+          if (ops.length === 0) {
+            sendJson(res, 200, { ok: true, value: getConfig() });
+            return true;
+          }
+          try {
+            const current = settingsSvc.describe({ redactSecrets: true }).find((d) => d.ns === ns);
+            const rev = Number.isInteger(body.revision) ? body.revision : current?.revision;
+            await settingsSvc.mutate(ns, ops, rev);
+            catalog.reset();
+            // 通知 DSH 刷新 provider 模型目录（停用勾选 / 上下文覆盖立即对选择器生效）
+            deps.onConfigUpdated?.();
+            const row = settingsSvc.describe({ redactSecrets: true }).find((d) => d.ns === ns) ?? null;
+            sendJson(res, 200, { ok: true, revision: row?.revision ?? 0, value: getConfig() });
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: 'save-failed', message: String(err?.message ?? err) });
+          }
+          return true;
+        }
       }
 
       // —— 登录 ——
@@ -233,6 +311,22 @@ export function createRaccoonRoutesHandler(deps) {
         const out = await pool.adoptDesktop();
         if (out.ok === true) catalog.reset();
         sendJson(res, out.ok === true ? 200 : 409, out);
+        return true;
+      }
+      if (method === 'POST' && sub === '/accounts/sync-info') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const onlyMissing = body.onlyMissing !== false;
+        const results = [];
+        for (const account of pool.list()) {
+          if (onlyMissing && account.phone) continue;
+          try {
+            await pool.syncUserInfo(account.id);
+            results.push({ id: account.id, ok: true, phone: pool.get(account.id)?.phone ?? '' });
+          } catch (error) {
+            results.push({ id: account.id, ok: false, message: redact(error?.message ?? String(error)) });
+          }
+        }
+        sendJson(res, 200, { ok: true, results });
         return true;
       }
       if (method === 'GET' && sub === '/accounts/desktop-probe') {
@@ -270,8 +364,25 @@ export function createRaccoonRoutesHandler(deps) {
             else if (action === 'in-pool') await pool.update(id, { inPool: true });
             else if (action === 'out-pool') await pool.update(id, { inPool: false });
             else if (action === 'quota') await pool.fetchBalance(id);
-            else if (action === 'checkin' || action === 'checkin-all') results.push({ id, ok: true, ...(await pool.checkinStatus(id)) });
-            else throw new UpstreamError(`不支持的批量动作 ${action}`, { code: UPSTREAM_CODE.INVALID_REQUEST });
+            else if (action === 'checkin') {
+              // 只查状态不执行打卡：一次返回该账号「积分每日签到 + 社区打卡」两个维度
+              const [daily, calendar] = await Promise.all([
+                pool.checkinStatus(id),
+                pool.checkinCalendar(id, String(body.activityCode || '2026-winter')).catch(() => null),
+              ]);
+              results.push({ id, ok: true, ...daily, daily, calendar });
+              continue;
+            } else if (action === 'run-checkin') {
+              const community = await runCommunityCheckinForAccount(account, String(body.activityCode || '2026-winter'), {
+                baseUrl: getConfig().baseUrl, getConfig, logger,
+              });
+              results.push({ id, ok: community.ok, community });
+              continue;
+            } else if (action === 'remark') {
+              await pool.setRemark(id, body.remark ?? '');
+              results.push({ id, ok: true });
+              continue;
+            } else throw new UpstreamError(`不支持的批量动作 ${action}`, { code: UPSTREAM_CODE.INVALID_REQUEST });
             results.push({ id, ok: true });
           } catch (error) {
             results.push({ id, ok: false, message: redact(error?.message ?? String(error)) });
@@ -322,15 +433,55 @@ export function createRaccoonRoutesHandler(deps) {
         sendJson(res, 200, await pool.checkinCalendar(id));
         return true;
       }
+      if (method === 'GET' && sub === '/checkin/auto-status') {
+        sendJson(res, 200, deps.autoCheckin?.status?.() ?? { enabled: false });
+        return true;
+      }
+      if (method === 'POST' && sub === '/checkin/desktop-auto') {
+        if (!deps.autoCheckin) {
+          sendJson(res, 501, { ok: false, message: '自动打卡模块未挂载' });
+          return true;
+        }
+        const body = await readJsonBody(req).catch(() => ({}));
+        sendJson(res, 200, await deps.autoCheckin.runOnce({
+          force: true,
+          accountIds: Array.isArray(body.accountIds) ? body.accountIds.map(String) : null,
+          activityCode: typeof body.activityCode === 'string' && body.activityCode ? body.activityCode : '2026-winter',
+          includeDaily: body.includeDaily !== false,
+        }));
+        return true;
+      }
+      // 按账号汇总「积分每日签到 + 社区活动打卡」今日状态（绝不混用当前选用账号）
+      if (method === 'GET' && sub === '/checkin/overview') {
+        const query = queryOf(req.url);
+        const idsParam = query.get('ids');
+        const filterIds = idsParam ? idsParam.split(',').map((s) => s.trim()).filter(Boolean) : null;
+        const activityCode = query.get('activityCode') || '2026-winter';
+        const targets = pool.list().filter((a) => !a.disabled && (!filterIds || filterIds.includes(a.id)));
+        const rows = [];
+        for (const account of targets) {
+          const [daily, calendar] = await Promise.all([
+            pool.checkinStatus(account.id).catch((error) => ({ status: 'error', claimable: false, points: 0, message: redact(error?.message ?? String(error)) })),
+            pool.checkinCalendar(account.id, activityCode).catch((error) => ({ activityStatus: 'error', status: 'error', done: false, consecutiveDays: 0, message: redact(error?.message ?? String(error)) })),
+          ]);
+          rows.push({ id: account.id, daily, calendar });
+        }
+        sendJson(res, 200, { activityCode, accounts: rows, auto: deps.autoCheckin?.status?.() ?? null, syncedAt: Date.now() });
+        return true;
+      }
       if (method === 'POST' && sub === '/checkin/run') {
         const body = await readJsonBody(req);
-        const id = typeof body.accountId === 'string' && body.accountId !== '' ? body.accountId : undefined;
-        let model = typeof body.model === 'string' ? body.model : '';
-        if (model === '') {
-          const entries = await catalog.list().catch(() => []);
-          model = entries[0]?.id ?? '';
+        const id = typeof body.accountId === 'string' && body.accountId !== '' ? body.accountId : '';
+        const account = id ? pool.get(id) : null;
+        if (!account) {
+          sendJson(res, 400, { error: 'account-required', message: '打卡必须指定具体账号（accountId）' });
+          return true;
         }
-        sendJson(res, 200, await pool.runActivityCheckin(id, { model }));
+        const out = await runCommunityCheckinForAccount(account, String(body.activityCode || '2026-winter'), {
+          baseUrl: getConfig().baseUrl, getConfig, logger,
+        });
+        const calendar = await pool.checkinCalendar(account.id, out.activityCode || '2026-winter').catch(() => null);
+        sendJson(res, 200, { ...out, id: account.id, status: out.ok ? (out.already ? 'already' : 'success') : (out.skipped ? 'skipped' : 'failed'), calendar });
         return true;
       }
       if (method === 'GET' && sub === '/activities') {
@@ -353,7 +504,9 @@ export function createRaccoonRoutesHandler(deps) {
         const rest = sub.slice('/account/'.length);
         const slash = rest.indexOf('/');
         const id = decodeURIComponent(slash === -1 ? rest : rest.slice(0, slash));
-        const action = slash === -1 ? ((await readJsonBody(req)).action ?? '') : rest.slice(slash + 1);
+        // 请求体流只能读一次：统一在此读出，后续 action / body 分支共用。
+        const body = await readJsonBody(req).catch(() => ({}));
+        const action = slash === -1 ? (body.action ?? '') : rest.slice(slash + 1);
         if (id === '' || id.length > 128) {
           sendJson(res, 400, { error: 'bad-id' });
           return true;
@@ -364,6 +517,17 @@ export function createRaccoonRoutesHandler(deps) {
           return true;
         }
         switch (action) {
+          case 'remark': {
+            const updated = await pool.setRemark(id, body.remark ?? '');
+            sendJson(res, 200, { ok: true, account: pool.views().find((view) => view.id === id) ?? null, remark: updated?.remark ?? '' });
+            return true;
+          }
+          case 'sync-info': {
+            await pool.syncUserInfo(id);
+            await pool.fetchBalance(id).catch(() => null);
+            sendJson(res, 200, { ok: true, account: pool.views().find((view) => view.id === id) ?? null });
+            return true;
+          }
           case 'quota': {
             const quota = await pool.fetchBalance(id);
             lastSyncAt = Date.now();
@@ -466,13 +630,19 @@ export function createRaccoonRoutesHandler(deps) {
             return true;
           }
           case 'checkin-activity': {
-            const entries = await catalog.list().catch(() => []);
-            sendJson(res, 200, await pool.runActivityCheckin(id, { model: entries[0]?.id ?? '' }));
+            const out = await runCommunityCheckinForAccount(account, String(body.activityCode || '2026-winter'), {
+              baseUrl: getConfig().baseUrl, getConfig, logger,
+            });
+            sendJson(res, 200, { ...out, id, status: out.ok ? (out.already ? 'already' : 'success') : (out.skipped ? 'skipped' : 'failed') });
             return true;
           }
           case 'claim-daily': {
-            const body = await readJsonBody(req).catch(() => ({}));
-            sendJson(res, 200, await pool.claimDaily(id, String(body.captchaParam ?? '')));
+            const captchaParam = String(body.captchaParam ?? '');
+            if (!captchaParam.trim()) {
+              sendJson(res, 200, await runDailyClaimForAccount(account, { upstream, getConfig, logger }));
+              return true;
+            }
+            sendJson(res, 200, await pool.claimDaily(id, captchaParam));
             return true;
           }
           case 'run-tasks': {

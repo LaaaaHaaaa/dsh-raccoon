@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'raccoon-auto-checkin-'));
+process.env.RACCOON_AUTH_FILE = path.join(tmp, 'auth.json');
+fs.writeFileSync(process.env.RACCOON_AUTH_FILE, JSON.stringify({ access_token: 'tok-desktop' }));
+
+const { probeActivity, readDesktopCredential, createAutoCheckin, todayShanghai, sliderTrajectory, runDailyClaimForAccount } = await import('../src/auto-checkin.js');
+
+const traj = sliderTrajectory(280, () => 0.5);
+assert.ok(traj.length >= 20, '轨迹点数充足');
+assert.equal(traj.at(-1).p, 1, '轨迹最终到达 100%');
+assert.ok(traj.some((p) => p.hold), '轨迹含末端静止帧');
+
+assert.equal(readDesktopCredential()?.accessToken, 'tok-desktop');
+const today = todayShanghai();
+
+let mode = 'active-today';
+globalThis.fetch = async (url) => {
+  const u = String(url);
+  const ok = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify({ code: 0, biz_code: 'success', data }), json: async () => ({ code: 0, biz_code: 'success', data }) });
+  if (u.includes('/activities/2026-winter/checkin/calendar')) {
+    if (mode === 'ended') return ok({ activity_status: 'ended', cycles: [] });
+    const status = mode === 'done' ? 'checked_auto' : mode === 'future' ? 'future' : 'today';
+    return ok({
+      activity_status: mode === 'future' ? 'not_started' : 'active',
+      cycles: [{ cycle_start: today, cycle_end: today, consecutive_days: 1, makeup_used: 0, makeup_limit: 2, days: [{ date: today, status }] }],
+    });
+  }
+  if (u.includes('/activities/2026-winter')) {
+    return ok({ activity_code: '2026-winter', title: '21天打卡挑战', stage: mode === 'ended' ? 'ended' : 'in_progress', end_time: mode === 'ended' ? '2026-01-01T23:59:59+08:00' : '2027-02-28T23:59:59+08:00' });
+  }
+  if (u.includes('setting_info')) return ok({ daily_point_claim: { status: 'claimed', points: 300 } });
+  if (u.includes('points/grant')) return ok({});
+  return ok({});
+};
+
+let p = await probeActivity('tok-desktop', 'https://xiaohuanxiong.com', '2026-winter');
+assert.equal(p.eligible, true);
+assert.equal(p.done, false);
+
+mode = 'done';
+p = await probeActivity('tok-desktop', 'https://xiaohuanxiong.com', '2026-winter');
+assert.equal(p.done, true);
+assert.equal(p.eligible, false, '今天已打过卡时无需再执行');
+
+mode = 'ended';
+p = await probeActivity('tok-desktop', 'https://xiaohuanxiong.com', '2026-winter');
+assert.equal(p.eligible, false, '活动结束必须判定为不可执行');
+assert.equal(p.done, false);
+
+mode = 'future';
+p = await probeActivity('tok-desktop', 'https://xiaohuanxiong.com', '2026-winter');
+assert.equal(p.eligible, false, '未开始活动必须判定为不可执行');
+
+// 集成验证：活动已结束时，runOnce 直接跳过且不启动客户端
+mode = 'ended';
+const ac = createAutoCheckin({ getConfig: () => ({ enabled: true, baseUrl: 'https://xiaohuanxiong.com', accounts: { autoWinterCheckin: true, checkinActivityCodes: [] } }), logger: null });
+// 指定不存在的 accountId 时不应触发任何本地客户端任务
+const out = await ac.runOnce({ accountIds: ['missing-account'] });
+assert.equal(out.skipped, true);
+assert.equal(out.results.length, 0, '未命中目标账号时不得触发本地客户端任务');
+assert.ok(ac.status().enabled === true && Array.isArray(ac.status().monitoredActivities));
+
+// 验证 runCommunityCheckinForAccount 对「活动已结束/已打卡/今日状态非 today」账号不启动桌面切换
+const { runCommunityCheckinForAccount } = await import('../src/auto-checkin.js');
+const rDone = await runCommunityCheckinForAccount({ id: 'a1', uid: 'a1', accessToken: 'tok-1', device: {} }, '2026-winter', {
+  baseUrl: 'https://xiaohuanxiong.com', getConfig: () => ({ enabled: true, baseUrl: 'https://xiaohuanxiong.com', accounts: { autoDesktopSwitchCheckin: true } }), logger: null,
+});
+// mode === 'ended' 时 activityStatus 非 active，直接 skipped 而不触碰桌面客户端
+assert.equal(rDone.skipped, true);
+
+// 积分每日签到：今日已领时不启动桌面客户端，直接返回已领取
+const rClaimed = await runDailyClaimForAccount({ id: 'a1', uid: 'a1', accessToken: 'tok-1', orgCode: '' }, {
+  getConfig: () => ({ baseUrl: 'https://xiaohuanxiong.com', accounts: { autoDesktopSwitchCheckin: true } }),
+});
+assert.equal(rClaimed.status, 'claimed');
+assert.equal(rClaimed.ok, true);
+
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log('auto-checkin tests passed');

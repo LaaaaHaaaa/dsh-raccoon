@@ -63,6 +63,9 @@ export function toAccountView(account) {
     id: account.id,
     name: account.name || account.uid || account.id,
     uid: account.uid || '',
+    phone: account.phone || '',
+    remark: account.remark || '',
+    displayName: account.remark || (account.phone ? `${account.name || account.uid || '账号'}（${account.phone}）` : (account.name || account.uid || account.id)),
     orgCode: account.orgCode || '',
     source: account.source || 'login',
     inPool: account.inPool !== false,
@@ -163,7 +166,9 @@ export function createAccountPool({
       fileStore.write(next);
       return;
     }
-    await service.modifyRecord(POOL_KEY, async () => ({ kind: 'grant', payload: next }));
+    // DSH credentials 的 JSON 校验器不接受 undefined（如可选 avatar 字段），落库前去掉。
+    const clean = JSON.parse(JSON.stringify(next, (_key, value) => (value === undefined ? null : value)));
+    await service.modifyRecord(POOL_KEY, async () => ({ kind: 'grant', payload: clean }));
   }
 
   async function load({ force = false } = {}) {
@@ -208,6 +213,7 @@ export function createAccountPool({
 
   async function upsert(credential) {
     await load();
+    const snapshot = JSON.parse(JSON.stringify(accounts));
     const index = accounts.findIndex((account) => account.id === credential.id || (credential.uid && account.uid === credential.uid));
     if (index === -1) {
       accounts.push(credential);
@@ -218,6 +224,8 @@ export function createAccountPool({
         ...existing,
         ...credential,
         createdAt: existing.createdAt ?? credential.createdAt ?? Math.floor(Date.now() / 1000),
+        phone: credential.phone || existing.phone || '',
+        remark: credential.remark ?? existing.remark ?? '',
         device: {
           ...existing.device,
           ...credential.device,
@@ -225,7 +233,12 @@ export function createAccountPool({
         },
       };
     }
-    await persist();
+    try {
+      await persist();
+    } catch (error) {
+      accounts = snapshot;
+      throw error;
+    }
     return accounts.find((account) => account.id === credential.id);
   }
 
@@ -466,6 +479,7 @@ export function createAccountPool({
     return update(id, {
       uid: info.uid,
       name: info.name || account.name,
+      phone: info.phone || account.phone || '',
       orgCode: info.orgCode,
       avatar: info.avatar || account.avatar,
       lastError: '',
@@ -785,6 +799,7 @@ export function createAccountPool({
     const candidates = [
       explicit,
       dir ? path.join(dir, 'auth.json') : undefined,
+      path.join(os.homedir(), 'Library/Application Support/office-raccoon/agent/config/auth.json'),
       path.join(os.homedir(), '.box-agent', 'config', 'auth.json'),
     ].filter(Boolean);
     for (const candidate of candidates) {
@@ -828,6 +843,7 @@ export function createAccountPool({
       id: info.uid || `desktop-${probe.credential.accessToken.slice(-8)}`,
       uid: info.uid,
       name: info.name || '桌面端账号',
+      phone: info.phone || '',
       orgCode: info.orgCode,
       accessToken: probe.credential.accessToken,
       refreshToken: probe.credential.refreshToken,
@@ -930,12 +946,12 @@ export function createAccountPool({
     return { id, ok: true, daily, steps };
   }
 
-  /** 社区冬日打卡：今天的打卡状态（calendar）。 */
-  async function checkinCalendar(id) {
+  /** 社区活动打卡：某账号今天的打卡状态（calendar，默认 2026-winter）。 */
+  async function checkinCalendar(id, activityCode = '2026-winter') {
     const account = id === undefined ? await acquire() : get(id);
     if (account === undefined) throw new UpstreamError('账号不存在', { code: UPSTREAM_CODE.INVALID_REQUEST });
     const cfg = getConfig();
-    const payload = await upstream.json(ENDPOINTS.activityCalendar, {
+    const payload = await upstream.json(ENDPOINTS.activityCalendarPath ? ENDPOINTS.activityCalendarPath(activityCode) : ENDPOINTS.activityCalendar, {
       headers: { ...desktopHeaders({ token: account.accessToken, orgCode: account.orgCode }), accept: 'application/json' },
       baseUrl: communityOriginOf(cfg.baseUrl),
       timeoutMs: cfg.timeouts.catalogMs,
@@ -1125,7 +1141,24 @@ export function createAccountPool({
 
   /** 设置池开关 / 当前选用。 */
   function setPool(patch) {
+    if (patch.selectedId !== undefined) {
+      const target = accounts.find((account) => account.id === patch.selectedId);
+      if (!target) {
+        // 无效 selectedId 不写入状态文件，避免界面显示指向不存在的账号
+        const { selectedId: _drop, ...rest } = patch;
+        return writeState({ ...rest, selectedId: state.selectedId && accounts.some((a) => a.id === state.selectedId) ? state.selectedId : '' });
+      }
+    }
     return writeState(patch);
+  }
+
+  /** 给账号设置备注（如手机号归属人 / 分组说明），即时持久化。 */
+  async function setRemark(id, remark) {
+    await load();
+    const account = get(id);
+    if (account === undefined) return undefined;
+    const clean = String(remark ?? '').trim().slice(0, 60);
+    return update(id, { remark: clean });
   }
 
   /** 导出账号（含令牌，仅写本机文件，返回路径与脱敏预览）。 */
@@ -1141,6 +1174,8 @@ export function createAccountPool({
         id: account.id,
         uid: account.uid,
         name: account.name,
+        phone: account.phone || '',
+        remark: account.remark || '',
         orgCode: account.orgCode,
         access_token: account.accessToken,
         refresh_token: account.refreshToken,
@@ -1189,6 +1224,8 @@ export function createAccountPool({
           id: String(credential?.uid ?? row?.uid ?? row?.id ?? '').trim() || `import-${accessToken.slice(-8)}`,
           uid: String(credential?.uid ?? row?.uid ?? '').trim(),
           name: String(row?.name ?? credential?.name ?? '').trim() || '导入账号',
+          phone: String(row?.phone ?? credential?.phone ?? '').trim(),
+          remark: String(row?.remark ?? '').trim(),
           orgCode: String(row?.orgCode ?? '').trim(),
           accessToken,
           refreshToken: String(credential?.refresh_token ?? credential?.refreshToken ?? '').trim(),
@@ -1219,6 +1256,7 @@ export function createAccountPool({
     readState,
     writeState,
     setPool,
+    setRemark,
     adoptDesktop,
     writeBackDesktop,
     probeDesktop,

@@ -107,6 +107,14 @@ await t('401 区分「没登录」与「令牌无效」', async () => {
   assert.equal(bad.code, UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID);
 });
 
+await t('403 200114 模型权限被拒归类 MODEL_FORBIDDEN，不冒充登录失效', async () => {
+  const { classifyFailure } = await import('../src/http.js');
+  const c = classifyFailure(403, { error: { code: 200114, message: '当前请求无权访问模型服务' } });
+  assert.equal(c.code, UPSTREAM_CODE.MODEL_FORBIDDEN);
+  assert.notEqual(c.code, UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED);
+  assert.match(c.message, /小浣熊/);
+});
+
 await t('429 带 Retry-After、402 → QUOTA、503 → SERVER', async () => {
   const rate = await upstream.json('/rate').catch((e) => e);
   assert.equal(rate.retryAfterMs, 3000);

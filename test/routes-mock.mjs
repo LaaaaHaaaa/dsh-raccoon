@@ -149,13 +149,30 @@ await t('登录三条路由转发到登录管理器', async () => {
   assert.deepEqual(env.loginCalls.filter((c) => c.startsWith('code:')), ['code:OK-1', 'code:BAD']);
 });
 
-await t('冬日打卡：日历与一键打卡（如实回报 ineligible）', async () => {
-  const calendar = await call('/plugins/dsh-raccoon/checkin/calendar');
+await t('按账号社区打卡：未指定 accountId 明确拒绝，不再乱用池里随机账号', async () => {
+  const calendar = await call('/plugins/dsh-raccoon/checkin/calendar?accountId=uid-1');
   assert.equal(calendar.status, 200);
   assert.equal(calendar.json.date, new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(Date.now()));
-  const out = await call('/plugins/dsh-raccoon/checkin/run', { method: 'POST', body: {} });
-  assert.equal(out.status, 200);
-  assert.ok(['success', 'ineligible', 'unknown', 'unavailable', 'already'].includes(out.json.status), JSON.stringify(out.json));
+  const missing = await call('/plugins/dsh-raccoon/checkin/run', { method: 'POST', body: {} });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.json.error, 'account-required');
+});
+
+await t('按账号签到状态汇总 overview + 备注修改回显手机号/备注', async () => {
+  const overview = await call('/plugins/dsh-raccoon/checkin/overview');
+  assert.equal(overview.status, 200);
+  assert.equal(overview.json.accounts.length, 1);
+  assert.equal(overview.json.accounts[0].id, 'uid-1');
+  assert.equal(overview.json.accounts[0].daily.claimable, true);
+  const remark = await call('/plugins/dsh-raccoon/account/uid-1', { method: 'POST', body: { action: 'remark', remark: '主号备注' } });
+  assert.equal(remark.status, 200);
+  assert.equal(remark.json.account.remark, '主号备注');
+  const st = await call('/plugins/dsh-raccoon/state');
+  assert.equal(st.json.accounts.find((a) => a.id === 'uid-1').remark, '主号备注');
+  // 无效 selectedId 不应污染 state
+  await call('/plugins/dsh-raccoon/pool', { method: 'POST', body: { enabled: true, selectedId: 'nonexistent-uid' } });
+  const st2 = await call('/plugins/dsh-raccoon/state');
+  assert.notEqual(st2.json.pool.selectedId, 'nonexistent-uid');
 });
 
 await t('活动与诊断：签到状态 + 新手任务 + 邀请码', async () => {

@@ -33,8 +33,26 @@ function numberOr(value, fallback) {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback;
 }
 
+/** 把目标档位夹取到模型支持的档位列表里最接近的一档。 */
+export function nearestSupportedEffort(efforts, wanted) {
+  if (!Array.isArray(efforts) || efforts.length === 0 || !wanted) return '';
+  if (efforts.includes(wanted)) return wanted;
+  const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+  const wi = order.indexOf(wanted);
+  if (wi === -1) return '';
+  let best = '';
+  let bestDist = Infinity;
+  for (const e of efforts) {
+    const ei = order.indexOf(e);
+    if (ei === -1) continue;
+    const d = Math.abs(ei - wi);
+    if (d < bestDist) { bestDist = d; best = e; }
+  }
+  return best;
+}
+
 /** 从 params.raccoon_thinking 解析可用档位（按官方规则：managed && supported 才生效）。 */
-export function resolveEfforts(params, cfg) {
+export function resolveEfforts(params, cfg, modelId = '') {
   const thinking = params?.raccoon_thinking;
   if (thinking !== null && typeof thinking === 'object' && thinking.managed === true && thinking.supported === true) {
     const canDisable = thinking.can_disable === true;
@@ -48,15 +66,16 @@ export function resolveEfforts(params, cfg) {
     levels.sort((a, b) => order.indexOf(a) - order.indexOf(b));
     const efforts = canDisable ? ['none', ...levels] : levels;
     if (efforts.length === 0) return { efforts: [], defaultEffort: '' };
-    const wanted = cfg.generation.defaultEffort;
+    const wanted = String(cfg.catalog?.modelEfforts?.[modelId] || cfg.generation.defaultEffort || '').toLowerCase();
     return {
       efforts,
-      defaultEffort: wanted !== '' && efforts.includes(wanted) ? wanted : '',
+      defaultEffort: nearestSupportedEffort(efforts, wanted),
     };
   }
   // 目录没写思考能力：按 DSH 档位直传（上游会剥离不支持的），仅在显式配置默认档时暴露。
-  if (cfg.generation.defaultEffort !== '' && cfg.reasoning.enabled) {
-    return { efforts: [cfg.generation.defaultEffort], defaultEffort: cfg.generation.defaultEffort };
+  const wanted = String(cfg.catalog?.modelEfforts?.[modelId] || cfg.generation.defaultEffort || '').toLowerCase();
+  if (wanted !== '' && cfg.reasoning.enabled) {
+    return { efforts: [wanted], defaultEffort: wanted };
   }
   return { efforts: [], defaultEffort: '' };
 }
@@ -66,14 +85,21 @@ export function normalizeModel(raw, cfg) {
   const id = String(raw?.model_name || raw?.name || '').trim();
   if (id === '') return null;
   const params = raw?.params !== null && typeof raw.params === 'object' ? raw.params : {};
-  const { efforts, defaultEffort } = resolveEfforts(params, cfg);
+  const { efforts, defaultEffort } = resolveEfforts(params, cfg, id);
   const tags = Array.isArray(raw?.tags) ? raw.tags.filter((t) => typeof t === 'string') : [];
   const supportsImages = raw?.supports_images === true
     || raw?.modalities?.input?.includes?.('image') === true
     || params?.supports_images === true
     || params?.vision === true
     || tags.includes('vision');
-  const contextWindow = numberOr(params.context_window ?? params.max_allowed_size, cfg.generation.contextWindow);
+  const upstreamContext = numberOr(params.context_window ?? params.max_allowed_size, cfg.generation.contextWindow);
+  const perModelCtx = Number(cfg.catalog?.modelContextWindows?.[id]);
+  const globalCtx = Number(cfg.catalog?.contextWindowOverride);
+  const contextWindow = Number.isFinite(perModelCtx) && perModelCtx > 0
+    ? Math.round(perModelCtx)
+    : (Number.isFinite(globalCtx) && globalCtx > 0
+      ? Math.round(globalCtx)
+      : upstreamContext);
   const maxOutputTokens = numberOr(params.max_output_tokens ?? params.max_tokens, 0);
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : null);
   const multiplier = num(raw?.billing_multiplier);
@@ -86,6 +112,7 @@ export function normalizeModel(raw, cfg) {
     name: String(raw?.description || raw?.display_name || raw?.name || id),
     description: String(raw?.description_zh || raw?.description || ''),
     contextWindow,
+    upstreamContextWindow: upstreamContext,
     maxOutputTokens,
     supportsImages,
     supportsToolCall: params?.supports_tool_call !== false,
@@ -122,6 +149,10 @@ export function createCatalog({ upstream, pool, getConfig, logger }) {
     cfg.generation.defaultEffort,
     cfg.reasoning.enabled ? 1 : 0,
     (cfg.catalog.disabledModels ?? []).join(','),
+    Number(cfg.catalog.contextWindowOverride || 0),
+    JSON.stringify(cfg.catalog.modelContextWindows ?? {}),
+    cfg.generation.defaultEffort,
+    JSON.stringify(cfg.catalog.modelEfforts ?? {}),
   ].join('|');
 
   async function fetchCatalog(account, cfg, signal) {
@@ -145,10 +176,8 @@ export function createCatalog({ upstream, pool, getConfig, logger }) {
         out.push(entry);
       }
     }
-    const blocked = new Set(cfg.catalog.disabledModels ?? []);
-    const filtered = out.filter((entry) => !blocked.has(entry.id));
-    filtered.sort((a, b) => (a.visible === b.visible ? a.id.localeCompare(b.id) : a.visible ? -1 : 1));
-    return filtered;
+    out.sort((a, b) => (a.visible === b.visible ? a.id.localeCompare(b.id) : a.visible ? -1 : 1));
+    return out;
   }
 
   /** 拉目录：令牌失效就强制刷新一次再重试。 */

@@ -69,7 +69,8 @@ export class RaccoonAdapter extends LlmAdapter {
   async listModels(_provider) {
     const cfg = this.getConfig();
     if (!cfg.enabled) return [];
-    const entries = await this.catalog.list().catch(() => []);
+    const blocked = new Set(cfg.catalog?.disabledModels ?? []);
+    const entries = (await this.catalog.list().catch(() => [])).filter((entry) => !blocked.has(entry.id));
     return entries.map((entry) => this.catalog.toModelInfo(entry));
   }
 
@@ -242,6 +243,19 @@ export class RaccoonAdapter extends LlmAdapter {
           triedAccounts.push(account.id);
         }
         // 记录一次换号（下一次循环会取别的号），给诊断页看。
+        // 模型权限被拒（200114）：当前账号设备/模型权限异常，排除该号换下一个健康账号再试。
+        if (code === UPSTREAM_CODE.MODEL_FORBIDDEN && !emitted && !triedAccounts.includes(account.id)) {
+          triedAccounts.push(account.id);
+          if (attempt < attempts && this.pool.select?.({ exclude: triedAccounts })) {
+            continue;
+          }
+          // 所有号都试过仍被拒：直接给出清晰的小浣熊模型权限错误，不冒充登录 DeepSeek 失效。
+          const total = this.pool.list?.().filter((a) => !a.disabled).length ?? 0;
+          throw toLlmError(new UpstreamError(
+            `小浣熊模型「${entry.id}」拒绝了全部 ${total || triedAccounts.length} 个可用账号的访问（${error?.message || '403 无权访问模型服务'}）`,
+            { code: UPSTREAM_CODE.MODEL_FORBIDDEN, status: 403, retriable: false },
+          ));
+        }
         if (triedAccounts.includes(account.id) && attempt < attempts) {
           const nextPick = this.pool.select?.({ exclude: triedAccounts });
           if (nextPick !== undefined) {

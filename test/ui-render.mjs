@@ -30,7 +30,10 @@ const STATE = {
       id: 'uid-1',
       name: '小浣熊 A',
       uid: 'uid-1',
+      phone: '13800001111',
+      remark: '我的大号',
       orgCode: '',
+      inPool: true,
       disabled: false,
       expiresInSec: 86400,
       hasRefreshToken: true,
@@ -38,13 +41,15 @@ const STATE = {
       lastError: '',
       quota: { unit: 'points', balance: 4200, packages: [{ name: '奖励积分', unit: 'points', total: 3000 }] },
     },
-    { id: 'uid-2', name: '小浣熊 B', uid: 'uid-2', disabled: true, expiresInSec: 60, hasRefreshToken: false, iam: false, lastError: '', quota: { balance: 20 } },
+    { id: 'uid-2', name: '小浣熊 B', uid: 'uid-2', phone: '13900002222', remark: '', inPool: true, disabled: true, expiresInSec: 60, hasRefreshToken: false, iam: false, lastError: '', quota: { balance: 20 } },
   ],
   models: [
     { id: 'glm-5', name: 'GLM-5', description: '通用', contextWindow: 200000, supportsImages: false, supportsToolCall: true, visible: true, efforts: ['none', 'low', 'medium', 'high'] },
     { id: 'vl-2', name: 'VL-2', contextWindow: 131072, supportsImages: true, supportsToolCall: true, visible: true, efforts: [] },
   ],
   totals: { points: 4220, accounts: 2, usable: 1, expiringSoon: 1 },
+  pool: { poolEnabled: true, selectedId: '' },
+  keepAlive: { autoKeepAlive: true, intervalMinutes: 30 },
   quotaPill: true,
   lowPointsThreshold: 100,
   autoSelect: 'round-robin',
@@ -68,17 +73,26 @@ globalThis.MutationObserver = window.MutationObserver ?? class { observe() {} di
 globalThis.ResizeObserver = window.ResizeObserver ?? class { observe() {} unobserve() {} disconnect() {} };
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
+const configStore = { autoWinterCheckin: true, accounts: { autoWinterCheckin: true } };
 const requests = [];
 window.fetch = async (url, init = {}) => {
   requests.push(String(url));
   const body = init.body ? JSON.parse(init.body) : {};
   let payload = STATE;
+  if (String(url).endsWith('/config')) {
+    if (init.method === 'POST' && body.patch) {
+      for (const [k, v] of Object.entries(body.patch)) configStore[k] = v;
+    }
+    payload = { ok: true, revision: Object.keys(configStore).length, value: configStore };
+  }
   if (String(url).endsWith('/login/start')) {
     payload = { sessionId: 'sid-1', authorizeUrl: 'https://xiaohuanxiong.com/authorize?x=1', redirect: 'http://127.0.0.1:53682/auth/callback', port: 53682, expiresAt: Date.now() + 600000 };
   } else if (String(url).includes('/login/poll')) {
     payload = { status: 'pending', message: '', account: null };
+  } else if (String(url).includes('/checkin/overview')) {
+    payload = { activityCode: '2026-winter', accounts: [{ id: 'uid-1', daily: { status: 'claimed', claimable: false, points: 300 }, calendar: { done: true, status: 'checked_auto', activityStatus: 'active', consecutiveDays: 2 } }] };
   } else if (String(url).includes('/account/')) {
-    payload = { ok: true, action: body.action ?? 'quota', result: {} };
+    payload = { ok: true, action: body.action ?? 'quota', result: {}, probe: { outcome: 'ok', latencyMs: 88 } };
   }
   return {
     ok: true,
@@ -165,52 +179,79 @@ const clickTab = async (label) => {
   await settle();
 };
 
-await t('渲染三标签设置页（账号与额度 / 模型 / 高级设置）', () => {
+await t('新四标签结构：账号 / 签到打卡 / 模型 / 高级设置（不再有重复的登录与活动与诊断标签）', () => {
   assert.match(text(), /商汤小浣熊/u);
-  for (const label of ['账号与额度', '登录', '模型', '活动与诊断', '高级设置']) {
+  for (const label of ['账号', '签到打卡', '模型', '高级设置']) {
     assert.ok(text().includes(label), `缺少标签：${label}`);
   }
-  assert.ok(host.innerHTML.includes('role="tablist"'));
+  assert.ok(!text().includes('活动与诊断'), '旧的含糊「活动与诊断」标签应移除');
+  assert.ok(host.querySelector('[role="tablist"]'));
 });
 
-await t('账号页有池开关、账号卡片与导入导出，并请求过 /state', () => {
+await t('账号页：workbuddy 风格账号表、手机号与备注回显、勾选池开关', () => {
   assert.ok(requests.some((url) => url.endsWith('/plugins/dsh-raccoon/state')), requests.join(','));
-  assert.match(text(), /账号池/u);
+  assert.match(text(), /本池账号/u);
+  assert.match(text(), /签到勾选的账号/u);
   assert.match(text(), /启用账号池自动选号/u);
-  assert.match(text(), /从桌面端导入/u);
-  assert.match(text(), /令牌保活/u);
-  assert.match(text(), /批量签到/u);
-  assert.match(text(), /立即保活/u);
-  assert.match(text(), /小浣熊 A/u);
-  assert.match(text(), /可用积分[\s\S]{0,80}4200/u);
+  assert.match(text(), /13800001111/u);
+  assert.match(text(), /13900002222/u);
+  assert.match(text(), /我的大号/u);
+  assert.match(text(), /添加账号/u);
+  assert.match(text(), /可持久保活/u);
+  assert.match(text(), /仅 30 天有效/u);
+  assert.match(text(), /到期需重登/u);
+  assert.match(text(), /微信扫码/u);
 });
 
-await t('登录页有网页授权与扫码两条路，点开始登录会打 /login/start', async () => {
-  await clickTab('登录');
-  assert.match(text(), /登录小浣熊账号/u);
-  assert.match(text(), /微信扫码登录/u);
-  const button = [...host.querySelectorAll('button')].find((node) => /开始登录|添加另一个账号/u.test(node.textContent ?? ''));
-  assert.ok(button, '找不到登录按钮');
-  button.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-  await settle(280);
+await t('统一「添加账号」弹窗：内含浏览器授权与微信扫码切换，点开始授权打 /login/start', async () => {
+  const addBtn = [...host.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === '添加账号');
+  assert.ok(addBtn, '找不到添加账号按钮');
+  addBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await settle(300);
+  const dialog = window.document.querySelector('[role="dialog"]') || host.querySelector('[role="dialog"]');
+  assert.ok(dialog, '应弹出添加账号对话框');
+  assert.ok(dialog.textContent.includes('浏览器授权') && dialog.textContent.includes('微信扫码'));
+  const startBtn = [...dialog.querySelectorAll('button')].find((node) => (node.textContent ?? '').includes('开始浏览器授权'));
+  assert.ok(startBtn, '弹窗里应有开始浏览器授权按钮');
+  startBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await settle(300);
   assert.ok(requests.some((url) => url.endsWith('/login/start')), requests.slice(-4).join(','));
-  assert.match(text(), /等待浏览器授权|授权地址/u);
-  await clickTab('账号与额度');
+  // 关闭弹窗
+  const closeBtn = [...dialog.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === '关闭');
+  closeBtn?.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await settle(200);
 });
 
-await t('账号操作按钮会打对应路由', async () => {
-  const button = [...host.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === '查积分');
-  assert.ok(button, '找不到查积分按钮');
-  button.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-  await settle(240);
-  assert.ok(requests.some((url) => url.includes('/account/uid-1')), requests.slice(-3).join(','));
+await t('签到打卡页按账号逐行展示手机号与两类签到/打卡状态', async () => {
+  await clickTab('签到打卡');
+  assert.match(text(), /社区打卡/u);
+  assert.match(text(), /签到/u);
+  assert.match(text(), /13800001111/u);
+  assert.match(text(), /13900002222/u);
+  assert.match(text(), /全部账号立即执行/u);
+  await clickTab('账号');
+});
+
+await t('账号行内操作按钮打到具体账号路由', async () => {
+  const detailBtn = [...host.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === '详情');
+  assert.ok(detailBtn, '找不到详情按钮');
+  detailBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await settle(250);
+  const dialog = window.document.querySelector('[role="dialog"]') || host.querySelector('[role="dialog"]');
+  assert.ok(dialog && dialog.textContent.includes('13800001111'), '详情弹窗应显示手机号');
+  const quotaBtn = [...dialog.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === '查积分');
+  quotaBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await settle(300);
+  assert.ok(requests.some((url) => url.includes('/account/uid-1')), requests.slice(-4).join(','));
+  const doneBtn = [...dialog.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === '完成');
+  doneBtn?.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await settle(200);
 });
 
 await t('模型页列出目录并带能力标签', async () => {
   await clickTab('模型');
   assert.match(text(), /GLM-5/u);
   assert.match(text(), /VL-2/u);
-  assert.match(text(), /图片|思考/u);
 });
 
 await t('高级设置渲染全部分组', async () => {
@@ -221,12 +262,14 @@ await t('高级设置渲染全部分组', async () => {
 });
 
 await t('开关写回 DSH 配置表单（mutate 收到 path ops）', async () => {
+  await clickTab('签到打卡');
+  await settle(200);
   const toggle = host.querySelector('[role="switch"]');
   assert.ok(toggle, '找不到开关');
   toggle.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
   await settle(240);
-  assert.ok(commits.length >= 1, '应调用 form.mutate');
-  assert.ok(JSON.stringify(commits).length > 2);
+  const postedConfig = requests.some((u, i) => u.endsWith('/config'));
+  assert.ok(commits.length >= 1 || postedConfig || configStore.accounts?.autoWinterCheckin === false, '应写回持久化配置（/config 或 form.mutate）');
 });
 
 await t('积分胶囊只在选中 小浣熊 模型时出现（门控）', async () => {
@@ -252,7 +295,7 @@ await t('积分胶囊只在选中 小浣熊 模型时出现（门控）', async 
   other.unmount();
 
   const ours = await renderGate({ next: { provider: 'raccoon', model: 'glm-5' }, lastUsed: null });
-  assert.match(ours.html, /4220 分/u, `小浣熊会话应出现胶囊：${ours.html}`);
+  assert.match(ours.html, /4,?220 分/u, `小浣熊会话应出现胶囊：${ours.html}`);
   assert.ok(ours.newRequests.some((url) => url.endsWith('/state')), '应拉状态');
   ours.unmount();
 

@@ -19,6 +19,7 @@ import { createLoginManager } from './auth.js';
 import { createCatalog } from './catalog.js';
 import { RaccoonAdapter } from './adapter.js';
 import { createRaccoonRoutesHandler, pathnameOf, sendJson } from './routes.js';
+import { createAutoCheckin } from './auto-checkin.js';
 
 /** 插件版本（诊断页显示）。 */
 const VERSION = (() => {
@@ -47,6 +48,7 @@ export function apply(ctx, config) {
   });
   const catalog = createCatalog({ upstream, pool, getConfig, logger });
   const login = createLoginManager({ upstream, pool, getConfig, logger });
+  const autoCheckin = createAutoCheckin({ getConfig, logger, pool, upstream });
 
   const directoryEntries = [];
   let directoryHandle = null;
@@ -131,6 +133,11 @@ export function apply(ctx, config) {
     return () => stop();
   }, 'dsh-raccoon: keep-alive');
 
+  ctx.effect(() => {
+    const stop = autoCheckin.start();
+    return () => stop();
+  }, 'dsh-raccoon: auto community checkin');
+
   // —— 面板路由 ——
   ctx.inject(['webServer'], (webCtx) => {
     const webServer = webCtx.get?.('webServer') ?? webCtx.webServer;
@@ -141,8 +148,16 @@ export function apply(ctx, config) {
       pool,
       catalog,
       login,
+      autoCheckin,
       logger,
       version: VERSION,
+      settingsNamespace: 'llm-raccoon',
+      getSettingsService: () => {
+        try { return ctx.get?.('settings') ?? null; } catch { return null; }
+      },
+      onConfigUpdated: () => {
+        try { ctx.emit('llm/models-updated', PROVIDER_ID); } catch {}
+      },
     });
     const dispose = webServer.register({
       kind: 'prefix',

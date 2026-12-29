@@ -29,9 +29,14 @@ export const ENDPOINTS = Object.freeze({
   tasks: '/api/web/points/v1/tasks',
   dailyClaimPrepare: '/api/web/points/v2/daily-claim/prepare',
   dailyClaim: '/api/web/points/v2/daily-claim',
-  // 社区打卡活动（不同 origin：community.xiaohuanxiong.com）
+  // 社区打卡活动（不同 origin：community.xiaohuanxiong.com；路径按 activityCode 动态拼接）
   activityCalendar: '/api/web/community/v1/activities/2026-winter/checkin/calendar',
+  activityCalendarPath: (code = '2026-winter') => `/api/web/community/v1/activities/${encodeURIComponent(code)}/checkin/calendar`,
+  activityMetaPath: (code = '2026-winter') => `/api/web/community/v1/activities/${encodeURIComponent(code)}`,
   activityConsent: '/api/web/community/v1/winter/consent',
+  activityConsentPath: (code = '2026-winter') => (code === '2026-winter'
+    ? '/api/web/community/v1/winter/consent'
+    : `/api/web/community/v1/${encodeURIComponent(code)}/consent`),
   activityCases: '/api/web/office/v3/activity_cases',
   localTurns: '/api/web/office/v3/activity_cases/local_turns',
   balance: '/api/web/points/v1/balance',
@@ -321,6 +326,8 @@ export function parseUserInfo(data) {
   return {
     uid,
     name: String(source.name || source.nickname || '').trim(),
+    phone: String(source.phone || source.mobile || '').trim(),
+    nationCode: String(source.nation_code || source.nationCode || '').trim(),
     orgCode: identity === 'personal' ? '' : identity,
     trustedDeviceId: String(trusted.device_id || '').trim(),
     avatar: String(source.avatar || source.avatar_url || '').trim(),
