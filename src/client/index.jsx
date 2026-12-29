@@ -61,6 +61,7 @@ const DEFAULTS = {
     autoDailyCheckin: true,
     autoDailyCheckinIntervalMinutes: 180,
     autoDesktopSwitchCheckin: true,
+    headlessConcurrency: 2,
   },
   generation: { contextWindow: 200000, maxOutputTokens: 32768, defaultEffort: '', temperature: null, sendMaxTokens: true },
   images: { mode: 'auto', maxImages: 4, maxPerImageBytes: 4194304, maxTotalBytes: 12582912, pixelBudget: 8294400 },
@@ -133,6 +134,27 @@ const PANEL_CSS = `
 .rc-checkin-head { background: var(--rc-subtle); font-weight: 600; color: var(--rc-muted); font-size: 12px; }
 .rc-checkin-row { border-top: 0.5px solid var(--rc-line-soft); font-size: 12px; line-height: 18px; }
 .rc-modal-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.rc-kpi-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; }
+.rc-kpi { display: flex; flex-direction: column; gap: 2px; min-width: 96px; }
+.rc-kpi-num { font-size: 20px; font-weight: 650; line-height: 26px; color: var(--rc-text); font-variant-numeric: tabular-nums; }
+.rc-kpi-label { font-size: 12px; color: var(--rc-muted); line-height: 18px; }
+.rc-kpi-sep { width: 1px; height: 30px; background: var(--rc-line); }
+.rc-progress-card { border: 0.5px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #2563eb) 28%, var(--rc-line)); border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #2563eb) 4%, var(--rc-surface)); padding: 12px 14px; }
+.rc-bar-track { height: 5px; border-radius: 999px; background: var(--rc-subtle); overflow: hidden; margin-top: 6px; }
+.rc-bar-fill { height: 100%; border-radius: 999px; background: var(--dsw-alias-brand-primary, #2563eb); transition: width .35s ease; }
+.rc-stage-list { display: flex; flex-direction: column; margin-top: 8px; border-top: 0.5px solid var(--rc-line-soft); }
+.rc-stage-row { display: grid; grid-template-columns: minmax(120px, .8fr) minmax(0, 2fr) auto; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 0.5px dashed var(--rc-line-soft); font-size: 12px; }
+.rc-stage-row:last-child { border-bottom: 0; }
+.rc-dot-pulse { animation: rcPulse 1.2s ease-in-out infinite; }
+@keyframes rcPulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+.rc-tag-inline { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; line-height: 20px; }
+@media (max-width: 720px) {
+  .rc-checkin-head { display: none; }
+  .rc-checkin-row { grid-template-columns: 1fr; row-gap: 8px; }
+  .rc-checkin-row .rc-row-actions { justify-content: flex-start; max-width: none; }
+  .rc-stage-row { grid-template-columns: 1fr; gap: 2px; }
+  .rc-kpi-sep { display: none; }
+}
 `;
 
 function RcStyles() {
@@ -177,6 +199,89 @@ async function api(path, { method = 'GET', body } = {}) {
   }
   if (!response.ok) throw new Error(payload?.message ?? payload?.error ?? `HTTP ${response.status}`);
   return payload;
+}
+
+
+/** 轮询后台打卡任务进度：运行中每 2s 查一次，结束后触发 onSettled 回调刷新状态。 */
+function useBatchProgress(onSettled) {
+  const [taskId, setTaskId] = useState('');
+  const [task, setTask] = useState(null);
+  const timerRef = useRef(null);
+  const settledRef = useRef(null);
+  settledRef.current = onSettled;
+
+  const clear = useCallback(() => {
+    if (timerRef.current !== null) { clearInterval(timerRef.current); timerRef.current = null; }
+  }, []);
+
+  const watch = useCallback((id) => {
+    if (!id) return;
+    setTaskId(id);
+    clear();
+    const poll = async () => {
+      try {
+        const out = await api(`/checkin/batch-status?taskId=${encodeURIComponent(id)}`);
+        const t = out?.task || null;
+        setTask(t);
+        if (t && t.status !== 'running') {
+          clear();
+          await settledRef.current?.(t);
+        }
+      } catch {
+        // transient poll failure, keep polling
+      }
+    };
+    void poll();
+    timerRef.current = setInterval(() => { void poll(); }, 2000);
+  }, [clear]);
+
+  useEffect(() => () => clear(), [clear]);
+  return { taskId, task, watch, setTask, clear };
+}
+
+/** 渲染实时任务进度卡片（在「账号」与「签到打卡」两个标签页共用）。 */
+function BatchProgressCard({ task, onDismiss }) {
+  if (!task) return null;
+  const total = Number(task.total || task.items?.length || 0);
+  const done = Number(task.completedCount ?? (task.items || []).filter((i) => i.done).length);
+  const running = task.status === 'running';
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const okCount = (task.items || []).filter((i) => i.ok).length;
+  const failCount = (task.items || []).filter((i) => i.done && !i.ok).length;
+
+  const stageBadge = (it) => {
+    if (!it.done) {
+      return <Tag tone="brand"><span className="rc-dot rc-dot-ok rc-dot-pulse" />进行中</Tag>;
+    }
+    if (it.ok) return <Tag tone="ok">成功</Tag>;
+    return <Tag tone={it.stage === 'skipped' ? 'warn' : 'error'}>{it.stage === 'skipped' ? '跳过' : '未成功'}</Tag>;
+  };
+
+  return (
+    <div className={running ? 'rc-progress-card' : 'rc-card'}>
+      <Stack gap="0.45rem">
+        <Row between wrap align="center" gap="0.5rem">
+          <Row gap="0.45rem" align="center" wrap>
+            <span className="rc-title">{running ? `后台正在打卡（${done}/${total}）` : `本次打卡完成（成功 ${okCount}${failCount ? `，未成功 ${failCount}` : ''}）`}</span>
+            {!running && onDismiss ? <Button size="sm" variant="ghost" onClick={onDismiss}>收起</Button> : null}
+          </Row>
+          <Text size="xs" tone="muted">后台静默执行 · 不切换桌面客户端</Text>
+        </Row>
+        <div className="rc-bar-track"><div className="rc-bar-fill" style={{ width: `${running ? Math.max(6, pct) : 100}%` }} /></div>
+        {Array.isArray(task.items) && task.items.length > 0 ? (
+          <div className="rc-stage-list">
+            {task.items.map((it) => (
+              <div key={it.accountId} className="rc-stage-row">
+                <span style={{ fontWeight: 600, color: 'var(--rc-text)' }}>{it.label}{it.phone && !String(it.label).includes(it.phone) ? `（${it.phone}）` : ''}</span>
+                <span style={{ color: it.done && !it.ok ? 'var(--rc-err)' : it.done ? 'var(--rc-ok)' : 'var(--rc-muted)' }} title={it.message}>{it.message || (it.done ? '' : '处理中…')}</span>
+                <span>{stageBadge(it)}</span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </Stack>
+    </div>
+  );
 }
 
 function errText(error) {
@@ -784,7 +889,7 @@ function AccountIdentityCell({ account, overview, onTogglePool, onEditRemark }) 
 
 function AccountsTab({
   settings, state, error, loading, reload, busyMap, onAccountAction, onBatchRun, onTogglePool, onPool, onKeepAlive,
-  notice, setNotice, setBusyMap, overviewMap, onRefreshOverview, overviewLoading,
+  notice, setNotice, setBusyMap, overviewMap, onRefreshOverview, overviewLoading, accountsBatchTask, setAccountsBatch,
 }) {
   const accounts = state?.accounts ?? [];
   const totals = state?.totals ?? { points: 0, accounts: 0, usable: 0 };
@@ -966,6 +1071,7 @@ function AccountsTab({
         </div>
 
         {busyMap.__batchCheckin && busyMap.__progressText ? <Notice kind="info" title={busyMap.__progressText} /> : null}
+        {accountsBatchTask ? <BatchProgressCard task={accountsBatchTask} onDismiss={accountsBatchTask.status !== 'running' ? () => setAccountsBatch(null) : undefined} /> : null}
 
         {accounts.length === 0 ? (
           <EmptyState title="还没有小浣熊账号" description="点下方「添加账号」用浏览器授权或微信扫码登录一次，手机号会自动显示在账号行里。" />
@@ -1007,8 +1113,8 @@ function AccountsTab({
                       <Button
                         size="sm"
                         variant={cal?.done ? 'ghost' : 'subtle'}
-                        disabled={account.disabled || cal?.done || Boolean(busyMap.__batchCheckin)}
-                        loading={busyMap.__rowCheckinId === account.id || currentBusy}
+                        disabled={account.disabled || cal?.done || Boolean(busyMap.__batchCheckin) || accountsBatchTask?.status === 'running'}
+                        loading={busyMap.__rowCheckinId === account.id || (accountsBatchTask?.status === 'running' && (accountsBatchTask.items || []).some((it) => it.accountId === account.id && !it.done))}
                         title={`给 ${accountIdentityLabel(account)} 执行社区打卡`}
                         onClick={() => { void runRowCheckin(account); }}
                       >
@@ -1093,67 +1199,103 @@ function AccountsTab({
   );
 }
 
-/** 签到打卡：明确区分两种业务，并且每一行/每次执行都绑定到具体账号（手机号/备注）。 */
+/** 签到打卡：按账号展示状态，社区打卡走后台无头执行并实时展示进度。 */
 function CheckinTab({ state, reload, settings, setNotice }) {
   const accounts = state?.accounts ?? [];
   const [overview, setOverview] = useState({ accounts: [], auto: null });
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState('');
-  const [rowResults, setRowResults] = useState({});
+  const [captchaRowId, setCaptchaRowId] = useState('');
   const accountsCfg = groupOf(settings, 'accounts');
   const activityCode = '2026-winter';
 
-  const loadOverview = useCallback(async () => {
-    setLoading(true);
+  const loadOverview = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
     try {
       setOverview(await api(`/checkin/overview?activityCode=${encodeURIComponent(activityCode)}`));
     } catch (e) {
-      setNotice?.({ kind: 'error', text: `读取签到状态失败：${errText(e)}` });
+      if (!silent) setNotice?.({ kind: 'error', text: `读取状态失败：${errText(e)}` });
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }, [activityCode, setNotice]);
+  }, [setNotice]);
+
+  const { task: batchTask, watch, setTask: setBatchTask } = useBatchProgress(async (finishedTask) => {
+    await loadOverview({ silent: true });
+    await reload({ force: true });
+    const items = finishedTask?.items || [];
+    const ok = items.filter((i) => i.ok).length;
+    const bad = items.filter((i) => i.done && !i.ok).length;
+    setNotice?.({
+      kind: bad === 0 ? 'ok' : (ok > 0 ? 'warn' : 'error'),
+      text: bad === 0 ? `后台打卡完成：${ok} 个账号已打卡` : `打卡完成：成功 ${ok} 个，未成功 ${bad} 个（详情见进度列表）`,
+    });
+  });
 
   useEffect(() => { void loadOverview(); }, [loadOverview]);
 
-  const runCommunity = useCallback(async (accountIds, { includeCommunity = true, includeDaily = false, kind = 'community' } = {}) => {
-    const key = accountIds.length === 1 ? `${accountIds[0]}:${kind}` : `__all:${kind}`;
+  // 首次进入页面时，若后台恰好有正在跑的打卡批次，自动接上进度
+  useEffect(() => {
+    let cancelled = false;
+    void api('/checkin/batch-status').then((out) => {
+      if (!cancelled && out?.task && out.task.status === 'running') watch(out.task.taskId);
+    }).catch(() => null);
+    return () => { cancelled = true; };
+  }, [watch]);
+
+  const startCommunity = useCallback(async (accountIds = null, kind = 'community') => {
+    const key = accountIds && accountIds.length === 1 ? `${accountIds[0]}:${kind}` : `__all:${kind}`;
     setBusyId(key);
+    setNotice?.(null);
     try {
-      const out = await api('/checkin/desktop-auto', {
+      const out = await api('/checkin/batch', {
         method: 'POST',
-        body: { accountIds, activityCode, includeDaily, includeCommunity, force: true },
+        body: { accountIds: accountIds || null, activityCode, includeDaily: false },
       });
-      const lines = (out.results ?? []).map((r) => {
-        const parts = [];
-        if (r.community) parts.push(r.community.ok ? (r.community.already ? '社区已打过卡' : '社区打卡成功') : `社区未成功：${r.community.message}`);
-        if (r.daily) parts.push(r.daily.status === 'claimed' ? '积分已领' : r.daily.message);
-        return `${r.label}：${parts.join('；')}`;
-      });
-      setRowResults((prev) => {
-        const next = { ...prev };
-        for (const r of out.results ?? []) {
-          next[r.id] = includeCommunity ? (r.community?.message || '') : (r.daily?.message || '');
-        }
-        return next;
-      });
-      if (lines.length === 0) setNotice?.({ kind: 'info', text: out.reason || '本次没有需要执行的账号' });
-      else setNotice?.({ kind: out.ok ? 'ok' : 'warn', text: lines.join('\n') });
-      await loadOverview();
-      await reload();
+      if (!out.ok && out.message) {
+        setNotice?.({ kind: 'warn', text: out.message });
+      } else if (out.taskId) {
+        setBatchTask(out.task || null);
+        watch(out.taskId);
+      }
     } catch (e) {
-      setNotice?.({ kind: 'error', text: `执行失败：${errText(e)}` });
+      setNotice?.({ kind: 'error', text: `启动失败：${errText(e)}` });
     } finally {
       setBusyId('');
     }
-  }, [activityCode, loadOverview, reload, setNotice]);
+  }, [setNotice, setBatchTask, watch]);
+
+  const runDailyOnly = useCallback(async (accountIds = null) => {
+    const key = accountIds && accountIds.length === 1 ? `${accountIds[0]}:daily` : '__all:daily';
+    setBusyId(key);
+    setNotice?.(null);
+    try {
+      const out = await api('/checkin/desktop-auto', {
+        method: 'POST',
+        body: { accountIds: accountIds || null, includeDaily: true, includeCommunity: false, force: true },
+      });
+      const results = out.results || [];
+      const claimed = results.filter((r) => r.daily?.status === 'claimed').length;
+      const needCap = results.filter((r) => r.daily?.status === 'need-captcha' || (r.daily && !r.daily.ok)).length;
+      setNotice?.({
+        kind: needCap ? 'warn' : 'ok',
+        text: results.length === 0 ? '当前没有需要领取积分的账号' : `积分签到：${claimed} 个已领${needCap ? `，${needCap} 个需手动过验证码领取` : ''}`,
+      });
+      await loadOverview({ silent: true });
+      await reload();
+    } catch (e) {
+      setNotice?.({ kind: 'error', text: `积分签到失败：${errText(e)}` });
+    } finally {
+      setBusyId('');
+    }
+  }, [reload, loadOverview, setNotice]);
 
   const claimWithCaptcha = async (account, captcha) => {
-    setBusyId(captcha ? `${account.id}:captcha` : `${account.id}:popup`);
+    setBusyId(`${account.id}:captcha`);
     try {
       const out = await api(`/account/${encodeURIComponent(account.id)}`, { method: 'POST', body: { action: 'claim-daily', captchaParam: captcha || '' } });
       setNotice?.({ kind: out.status === 'claimed' ? 'ok' : 'warn', text: `${accountIdentityLabel(account)}：${out.message}` });
-      await loadOverview();
+      await loadOverview({ silent: true });
       await reload({ force: true });
     } catch (e) {
       setNotice?.({ kind: 'error', text: `${accountIdentityLabel(account)} 领取失败：${errText(e)}` });
@@ -1167,145 +1309,169 @@ function CheckinTab({ state, reload, settings, setNotice }) {
     for (const row of overview.accounts || []) m[row.id] = row;
     return m;
   }, [overview]);
-  const activeCount = accounts.filter((a) => !a.disabled).length;
+
+  const taskByAccount = useMemo(() => {
+    const m = {};
+    if (batchTask) for (const it of batchTask.items || []) m[it.accountId] = it;
+    return m;
+  }, [batchTask]);
+
+  const activeAccounts = accounts.filter((a) => !a.disabled);
+  const activeCount = activeAccounts.length;
   const doneCommunity = accounts.filter((a) => ovById[a.id]?.calendar?.done).length;
   const claimedDaily = accounts.filter((a) => ovById[a.id]?.daily?.status === 'claimed').length;
+  const undoneIds = activeAccounts.filter((a) => ovById[a.id]?.calendar?.done === false && ovById[a.id]?.calendar?.activityStatus === 'active').map((a) => a.id);
+  const batchRunning = batchTask?.status === 'running';
 
   return (
     <Stack gap="0.9rem" className="rc-wrap">
       <div className="rc-card rc-card-tint">
-        <Stack gap="0.6rem">
-          <Row between wrap align="center" gap="0.5rem">
-            <Row gap="0.5rem" align="center">
-              <Switch
-                checked={accountsCfg.autoDailyCheckin !== false}
-                aria-label="自动积分签到"
-                onChange={(next) => { void settings.setField('accounts', { ...accountsCfg, autoDailyCheckin: next }); }}
-              />
-              <span className="rc-title">积分每日签到（300 分）</span>
-            </Row>
+        <Stack gap="0.8rem">
+          <Row between wrap align="center" gap="0.6rem">
+            <div className="rc-kpi-row">
+              <div className="rc-kpi">
+                <span className="rc-kpi-num">{doneCommunity}<span style={{ fontSize: 13, fontWeight: 400, color: 'var(--rc-muted)' }}> / {activeCount}</span></span>
+                <span className="rc-kpi-label">社区打卡已完成</span>
+              </div>
+              <div className="rc-kpi-sep" />
+              <div className="rc-kpi">
+                <span className="rc-kpi-num">{claimedDaily}<span style={{ fontSize: 13, fontWeight: 400, color: 'var(--rc-muted)' }}> / {activeCount}</span></span>
+                <span className="rc-kpi-label">每日积分已领</span>
+              </div>
+            </div>
             <Row gap="0.4rem" wrap>
               <Button size="sm" variant="ghost" loading={loading} onClick={() => { void loadOverview(); }}>刷新状态</Button>
               <Button
                 size="sm"
                 variant="primary"
-                loading={busyId === '__all:daily'}
+                loading={batchRunning || busyId === '__all:community'}
                 disabled={activeCount === 0}
-                onClick={() => { void runCommunity(accounts.filter((a) => !a.disabled).map((a) => a.id), { includeDaily: true, includeCommunity: false, kind: 'daily' }); }}
+                onClick={() => { void startCommunity(undoneIds.length > 0 ? undoneIds : activeAccounts.map((a) => a.id), 'community'); }}
               >
-                全部领取积分
+                {batchRunning ? '后台打卡中…' : (undoneIds.length > 0 ? `一键打卡（${undoneIds.length} 个未打卡）` : '一键打卡')}
               </Button>
             </Row>
           </Row>
-          <Text size="sm" tone="muted">
-            只领取每日 300 积分：切到该账号在客户端点「领取积分」弹窗并自动过滑块，不发送任何案例消息、不新建对话草稿，完成后恢复原桌面账号。
-          </Text>
-          <Row gap="0.8rem" wrap>
-            <Tag>积分签到：{claimedDaily}/{activeCount} 已领</Tag>
-            <Text size="xs" tone="muted">{accountsCfg.autoDailyCheckin !== false ? `自动积分签到已开启（间隔 ${overview.auto?.dailyIntervalMinutes || 180} 分钟，仅处理可领账号）` : '积分自动签到已关闭'}</Text>
-          </Row>
-        </Stack>
-      </div>
-
-      <div className="rc-card">
-        <Stack gap="0.6rem">
-          <Row between wrap align="center" gap="0.5rem">
-            <Row gap="0.5rem" align="center">
+          <Row gap="0.8rem" wrap align="center">
+            <Row gap="0.4rem" align="center">
               <Switch
                 checked={accountsCfg.autoWinterCheckin === true}
                 aria-label="自动社区打卡"
                 onChange={(next) => { void settings.setField('accounts', { ...accountsCfg, autoWinterCheckin: next }); }}
               />
-              <span className="rc-title">社区活动打卡（冬日打卡）</span>
+              <Text size="xs" tone="muted">自动社区打卡{accountsCfg.autoWinterCheckin === true ? `（每 ${overview.auto?.intervalMinutes || 360} 分钟检查）` : ''}</Text>
             </Row>
-            <Button
-              size="sm"
-              variant="subtle"
-              loading={busyId === '__all:community'}
-              disabled={activeCount === 0}
-              onClick={() => { void runCommunity(accounts.filter((a) => !a.disabled).map((a) => a.id), { includeDaily: false, includeCommunity: true, kind: 'community' }); }}
-            >
-              全部执行社区打卡
+            <Row gap="0.4rem" align="center">
+              <Switch
+                checked={accountsCfg.autoDailyCheckin !== false}
+                aria-label="自动积分签到"
+                onChange={(next) => { void settings.setField('accounts', { ...accountsCfg, autoDailyCheckin: next }); }}
+              />
+              <Text size="xs" tone="muted">自动积分签到{accountsCfg.autoDailyCheckin !== false ? `（每 ${overview.auto?.dailyIntervalMinutes || 180} 分钟）` : ''}</Text>
+            </Row>
+            <Button size="sm" variant="subtle" loading={busyId === '__all:daily'} disabled={activeCount === 0 || busyId !== ''} onClick={() => { void runDailyOnly(null); }}>
+              领取全部积分
             </Button>
-          </Row>
-          <Text size="sm" tone="muted">
-            独立于积分签到：服务端要求桌面客户端真实跑完案例会话才算数，所以会自动切换桌面账号、在客户端唤起案例草稿并发送，完成后恢复原账号。默认不开启定时自动跑，避免频繁弹窗；开启后按设定间隔只处理未打卡的账号。
-          </Text>
-          <Row gap="0.8rem" wrap>
-            <Tag tone="brand">社区打卡：{doneCommunity}/{activeCount} 已完成</Tag>
-            <Text size="xs" tone="muted">{accountsCfg.autoWinterCheckin === true ? `社区自动打卡已开启（每 ${overview.auto?.intervalMinutes || 360} 分钟检查未打卡账号）` : '社区自动打卡已关闭（不会定时弹窗发消息，可手动点击右侧打卡）'}</Text>
           </Row>
         </Stack>
       </div>
 
+      <BatchProgressCard task={batchTask} onDismiss={batchTask && batchTask.status !== 'running' ? () => setBatchTask(null) : undefined} />
+
       {accounts.length === 0 ? (
-        <EmptyState title="还没有账号" description="先到「账号」标签添加账号，这里才会按账号列出打卡与签到状态。" />
+        <EmptyState title="还没有账号" description="先到「账号」标签添加账号，这里会列出每个账号的今日打卡与积分状态。" />
       ) : (
         <div className="rc-checkin-grid">
           <div className="rc-checkin-head">
-            <span>账号（手机号 / 备注）</span>
-            <span>打卡与签到今日状态</span>
+            <span>账号</span>
+            <span>今日打卡与积分</span>
             <span style={{ textAlign: 'right' }}>操作</span>
           </div>
           {accounts.map((account) => {
             const ov = ovById[account.id];
             const cal = ov?.calendar;
             const daily = ov?.daily;
-            const isRowBusy = busyId.startsWith(`${account.id}:`);
+            const taskItem = taskByAccount[account.id];
+            const isRunningThis = Boolean(taskItem && !taskItem.done);
+            const isBatchOtherRunning = batchRunning && !taskItem;
+            const mf = Boolean(account.modelForbidden) || /模型调用被拒/.test(String(account.lastError || ''));
+
             return (
               <div key={account.id} className="rc-checkin-row">
                 <div className="rc-cell">
                   <div className="rc-id-line">
-                    <span className="rc-name">{account.remark || account.name || account.id}</span>
+                    <span className="rc-name" title={account.name}>{account.remark || account.name || account.id}</span>
                     {account.disabled ? <Tag tone="default">已停用</Tag> : null}
-                    {needsRelogin(account) ? <Tag tone="error">需重新登录</Tag> : null}
                   </div>
-                  <div className="rc-id-line">
-                    {account.phone ? <span className="rc-phone">{account.phone}</span> : <span className="rc-faint">无手机号</span>}
-                  </div>
+                  <span className="rc-phone">{account.phone || '未获取手机号'}</span>
                 </div>
                 <div className="rc-cell">
-                  <div>
-                    <span className="rc-faint">打卡 </span>
-                    {cal === undefined ? <span className="rc-faint">读取中…</span>
-                      : cal.done ? <span className="rc-ok-text">已打卡（连续 {cal.consecutiveDays} 天）</span>
-                        : cal.activityStatus === 'active' ? <span className="rc-warn-text">未打卡</span>
-                          : <span className="rc-faint">活动未开始/已结束</span>}
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 14px', alignItems: 'center' }}>
+                    <span>
+                      <span className="rc-faint">社区 </span>
+                      {cal === undefined ? <span className="rc-faint">读取中…</span>
+                        : cal.done ? <span className="rc-ok-text">已打卡{cal.consecutiveDays ? `（连 ${cal.consecutiveDays} 天）` : ''}</span>
+                          : cal.activityStatus === 'active' ? <span className="rc-warn-text">未打卡</span>
+                            : <span className="rc-faint">活动未开放</span>}
+                    </span>
+                    <span>
+                      <span className="rc-faint">积分 </span>
+                      {daily === undefined ? <span className="rc-faint">…</span>
+                        : daily.status === 'claimed' ? <span className="rc-ok-text">已领 300</span>
+                          : daily.claimable ? <span className="rc-warn-text">可领 {daily.points || 300}</span>
+                            : <span className="rc-faint">不可领</span>}
+                    </span>
                   </div>
-                  <div>
-                    <span className="rc-faint">签到 </span>
-                    {daily === undefined ? <span className="rc-faint">读取中…</span>
-                      : daily.status === 'claimed' ? <span className="rc-ok-text">已领 300 分</span>
-                        : daily.claimable ? <span className="rc-warn-text">可领 {daily.points || 300} 分（需过滑块）</span>
-                          : <span className="rc-faint">{daily.status === 'error' ? '查询失败' : '今日不可领'}</span>}
-                  </div>
-                  {rowResults[account.id] ? <span className="rc-faint" title={rowResults[account.id]}>{String(rowResults[account.id]).slice(0, 40)}</span> : null}
+                  {taskItem ? (
+                    <span style={{ color: taskItem.done ? (taskItem.ok ? 'var(--rc-ok)' : 'var(--rc-err)') : 'var(--rc-muted)' }} title={taskItem.message}>
+                      {isRunningThis && <span className="rc-dot rc-dot-ok rc-dot-pulse" style={{ marginRight: 5 }} />}
+                      {taskItem.message}
+                    </span>
+                  ) : mf ? (
+                    <span className="rc-warn-text">模型权限受限（403），该号暂时无法跑模型</span>
+                  ) : null}
                 </div>
                 <div className="rc-row-actions">
                   <Button
                     size="sm"
                     variant={cal?.done ? 'ghost' : 'subtle'}
-                    disabled={account.disabled || needsRelogin(account) || cal?.done}
-                    loading={busyId === `${account.id}:community`}
-                    onClick={() => { void runCommunity([account.id], { includeDaily: false, includeCommunity: true, kind: 'community' }); }}
+                    disabled={account.disabled || cal?.done || isRunningThis || isBatchOtherRunning}
+                    loading={isRunningThis || busyId === `${account.id}:community`}
+                    onClick={() => { void startCommunity([account.id], 'community'); }}
                   >
-                    {cal?.done ? '已打卡' : '打卡'}
+                    {isRunningThis ? '打卡中…' : cal?.done ? '已打卡' : '后台打卡'}
                   </Button>
                   {daily?.claimable ? (
-                    <Button size="sm" variant="subtle" loading={busyId === `${account.id}:popup`} disabled={account.disabled || isRowBusy} onClick={() => { void claimWithCaptcha(account, ''); }}>领取积分</Button>
+                    <Button size="sm" variant="subtle" loading={busyId === `${account.id}:daily`} disabled={account.disabled || busyId !== '' || batchRunning} onClick={() => { void runDailyOnly([account.id]); }}>领积分</Button>
                   ) : null}
-                  <DailyClaimInlineButton
-                    disabled={isRowBusy || account.disabled}
-                    onSubmit={(captcha) => claimWithCaptcha(account, captcha)}
-                  />
+                  {captchaRowId === account.id ? null : (
+                    daily?.claimable ? <Button size="sm" variant="ghost" disabled={account.disabled || busyId !== ''} onClick={() => setCaptchaRowId(account.id)}>手动填码</Button> : null
+                  )}
+                  {captchaRowId === account.id ? (
+                    <Stack gap="0.25rem" style={{ minWidth: '10rem' }}>
+                      <CaptchaInput onSubmit={(v) => { setCaptchaRowId(''); void claimWithCaptcha(account, v); }} onCancel={() => setCaptchaRowId('')} disabled={busyId !== ''} />
+                    </Stack>
+                  ) : null}
                 </div>
               </div>
             );
           })}
         </div>
       )}
-      <Text size="xs" tone="muted">提示：粘贴滑块验证码参数仅对该行账号生效（在官网过了滑块、或自己拿到 captcha_param 时使用），不会发给其他账号。</Text>
     </Stack>
+  );
+}
+
+function CaptchaInput({ onSubmit, onCancel, disabled }) {
+  const [value, setValue] = useState('');
+  return (
+    <>
+      <TextInput value={value} placeholder="captcha_param" onChange={(e) => setValue(e.target.value)} />
+      <Row gap="0.25rem">
+        <Button size="sm" variant="subtle" disabled={disabled || !value.trim()} onClick={() => onSubmit(value)}>提交</Button>
+        <Button size="sm" variant="ghost" onClick={onCancel}>取消</Button>
+      </Row>
+    </>
   );
 }
 
@@ -1688,16 +1854,13 @@ function AdvancedTab({ settings }) {
             </Select>
           )}
         />
-        <SettingsRow
-          title="自动切桌面客户端账号打卡"
-          sub
-          description="社区打卡时若桌面登录的是别的账号，自动临时切换并在完成后恢复；关闭则只给当前桌面账号打卡。"
-          control={(
-            <Switch
-              checked={accounts.autoDesktopSwitchCheckin !== false}
-              onChange={(next) => { void settings.setField('accounts', { ...accounts, autoDesktopSwitchCheckin: next }); }}
-            />
-          )}
+        <NumberRow
+          title="后台打卡并发数"
+          description="社区打卡在后台隔离环境静默执行（不打开或切换桌面客户端），这里控制同时跑几个账号（1~4）"
+          value={accounts.headlessConcurrency ?? 2}
+          min={1}
+          max={4}
+          onCommit={(headlessConcurrency) => { void settings.setField('accounts', { ...accounts, headlessConcurrency }); }}
         />
         <SettingsRow
           title="自动尝试积分每日签到"
@@ -1842,21 +2005,19 @@ function RaccoonSettingsPage(props) {
     }
   }, [reload, setBusy]);
 
-  const busyBatchRef = useRef(false);
+  const { task: accountsBatchTask, watch: watchAccountsBatch, setTask: setAccountsBatch } = useBatchProgress(async () => {
+    await reload({ force: true });
+    await refreshOverview();
+  });
+
   const onBatchRun = useCallback(async (ids, _label, mode = 'checkin') => {
     if (!Array.isArray(ids) || ids.length === 0) return;
     const key = mode === 'test' ? '__batchTest' : '__batchCheckin';
-    if (busyBatchRef.current) return;
-    busyBatchRef.current = true;
-    setBusy(key, true, {
-      ...(mode !== 'test' && ids.length === 1 ? { __rowCheckinId: ids[0] } : {}),
-      __progressText: `正在处理 ${ids.length} 个账号（${ids.map((id) => {
-      const a = state?.accounts?.find((x) => x.id === id);
-      return a ? accountIdentityLabel(a) : id;
-    }).join('、')}）…` });
-    setNotice(null);
-    try {
-      if (mode === 'test') {
+    if (busyMap[key]) return;
+    if (mode === 'test') {
+      setBusy(key, true);
+      setNotice(null);
+      try {
         const results = [];
         for (const id of ids) {
           const a = state?.accounts?.find((x) => x.id === id);
@@ -1864,31 +2025,35 @@ function RaccoonSettingsPage(props) {
           results.push(`${a ? accountIdentityLabel(a) : id}：${out.probe?.outcome === 'ok' ? '可用' : (out.probe?.message || '失败')}`);
         }
         setNotice({ kind: 'ok', text: results.join('\n') });
-      } else {
-        // 使用 /checkin/desktop-auto 由后端按账号逐个切桌面执行，边等边给明确提示
-        if (ids.length > 1 && typeof globalThis.confirm === 'function') {
-          const ok = globalThis.confirm(`即将为 ${ids.length} 个勾选账号逐个执行社区打卡。\n\n打卡期间插件会自动把桌面客户端临时切到对应账号（每个约 1~2 分钟），完成后自动恢复你原来的桌面账号。现在开始吗？`);
-          if (!ok) { busyBatchRef.current = false; setBusy(key, false, { __progressText: '' }); return; }
-        }
-        setBusy(key, true, { ...(ids.length === 1 ? { __rowCheckinId: ids[0] } : {}), __progressText: `正在对 ${ids.length} 个勾选账号逐个执行签到/打卡（每个账号约需 1~3 分钟，期间桌面客户端会短暂切换登录账号）…` });
-        const out = await api('/checkin/desktop-auto', { method: 'POST', body: { accountIds: ids, includeDaily: true, force: true } });
-        const lines = (out.results ?? []).map((r) => {
-          const parts = [];
-          if (r.community) parts.push(r.community.ok ? (r.community.already ? '社区已打卡' : '社区打卡成功') : `社区未成功：${r.community.message}`);
-          if (r.daily) parts.push(r.daily.status === 'claimed' ? '积分已领' : r.daily.message);
-          return `${r.label}：${parts.join('；')}`;
-        });
-        setNotice({ kind: out.ok ? 'ok' : 'warn', text: lines.length ? lines.join('\n') : (out.reason || '没有需要执行的账号') });
+      } catch (e) {
+        setNotice({ kind: 'error', text: `测试失败：${errText(e)}` });
+      } finally {
+        setBusy(key, false);
       }
-      await reload({ force: true });
-      await refreshOverview();
-    } catch (e) {
-      setNotice({ kind: 'error', text: `批量操作失败：${errText(e)}` });
-    } finally {
-      busyBatchRef.current = false;
-      setBusy(key, false, { __progressText: '', __rowCheckinId: '' });
+      return;
     }
-  }, [reload, refreshOverview, setBusy, state]);
+
+    // 社区打卡：后台无头批量执行，立即返回并展示实时进度卡片
+    setBusy(key, true, { __progressText: '' });
+    setNotice(null);
+    try {
+      const out = await api('/checkin/batch', {
+        method: 'POST',
+        body: { accountIds: ids, activityCode: '2026-winter', includeDaily: false },
+      });
+      if (out.taskId) {
+        setAccountsBatch(out.task || null);
+        watchAccountsBatch(out.taskId);
+        setNotice({ kind: 'info', text: `已在后台启动 ${ids.length} 个账号的社区打卡（不切换桌面客户端，进度见下方列表）` });
+      } else {
+        setNotice({ kind: 'warn', text: out.message || '没有需要打卡的账号' });
+      }
+    } catch (e) {
+      setNotice({ kind: 'error', text: `启动打卡失败：${errText(e)}` });
+    } finally {
+      setBusy(key, false, { __progressText: '' });
+    }
+  }, [busyMap, state, reload, refreshOverview, setBusy, setAccountsBatch, watchAccountsBatch]);
 
   const onTogglePool = useCallback(async (account, checked) => {
     try {
@@ -1956,6 +2121,8 @@ function RaccoonSettingsPage(props) {
                 overviewMap={overviewMap}
                 onRefreshOverview={refreshOverview}
                 overviewLoading={overviewLoading}
+                accountsBatchTask={accountsBatchTask}
+                setAccountsBatch={setAccountsBatch}
               />
             ),
           },

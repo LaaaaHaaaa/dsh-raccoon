@@ -230,8 +230,9 @@ await t('签到打卡页按账号逐行展示手机号与两类签到/打卡状�
   assert.match(text(), /签到/u);
   assert.match(text(), /13800001111/u);
   assert.match(text(), /13900002222/u);
-  assert.match(text(), /全部领取积分/u);
-  assert.match(text(), /全部执行社区打卡/u);
+  assert.match(text(), /领取全部积分/u);
+  assert.match(text(), /一键打卡/u);
+  assert.match(text(), /后台打卡/u);
   await clickTab('账号');
 });
 

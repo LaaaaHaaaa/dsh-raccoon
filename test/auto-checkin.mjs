@@ -145,5 +145,71 @@ assert.equal(accMod.modelForbiddenMessageOf({ lastProbe: { outcome: 'model-forbi
 assert.equal(fs.existsSync(path.join(tmp, 'mf-backup.json')), false, '未触发桌面写回时不创建备份文件');
 
 
+// 6. 无头后台打卡引擎：UUIDv5 turn_id 格式正确、临时目录隔离、缺运行时时不碰桌面 auth.json
+const { computeActivityTurnId, isBoxAgentAvailable, createHeadlessBatchRunner } = await import('../src/headless-checkin.js');
+const tid1 = computeActivityTurnId('01a2bf10-e1e3-73e1-9239-781db7fecd9b', '2026-winter');
+assert.equal(tid1, 'f00ae30c-4e3b-55d2-96b8-1113357e328b', '与官方桌面真实活动 turn_id 完全一致（UUIDv5 确定性复现）');
+const tid2 = computeActivityTurnId('01a2bf10-e1e3-73e1-9239-781db7fecd9b', 'other-activity');
+assert.notEqual(tid1, tid2, '不同活动生成不同 turn_id');
+
+// 用假二进制脚本模拟 box-agent ACP 流程，验证 runHeadlessCommunityForAccount 的预登记 → prompt → complete 顺序
+process.env.RACCOON_BOX_AGENT_BIN = path.join(tmp, 'fake-box-agent.cjs');
+fs.writeFileSync(process.env.RACCOON_BOX_AGENT_BIN, "#!/usr/bin/env node\nconst fs = require('node:fs');\nconst logFile = process.env.RC_TEST_ORDER_FILE;\nconst writeOrder = (m) => fs.appendFileSync(logFile, m + String.fromCharCode(10));\nlet buf = '';\nprocess.stdin.setEncoding('utf8');\nprocess.stdin.on('data', (chunk) => {\n  buf += chunk;\n  const lines = buf.split('\\n');\n  buf = lines.pop() || '';\n  for (const l of lines) {\n    if (!l.trim()) continue;\n    const m = JSON.parse(l);\n    if (m.method === 'initialize') {\n      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } }) + String.fromCharCode(10));\n    } else if (m.method === 'session/new') {\n      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'sess-fake-1' } }) + String.fromCharCode(10));\n    } else if (m.method === 'session/prompt') {\n      writeOrder('prompt:' + m.params._meta.turnId);\n      setTimeout(() => {\n        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', _meta: { ok: true, turnId: m.params._meta.turnId } } }) + String.fromCharCode(10));\n      }, 60);\n    }\n  }\n});\n", { mode: 0o755 });
+
+// Mock global fetch for precheck/probe/activity/local_turns to avoid real network in unit tests
+const origFetch = globalThis.fetch;
+const orderFile = path.join(tmp, 'order.log');
+process.env.RC_TEST_ORDER_FILE = orderFile;
+let preRegistered = false;
+const expectedTurn = computeActivityTurnId('sess-fake-1', '2026-winter');
+globalThis.fetch = async (url, opts = {}) => {
+  const u = String(url);
+  const jsonRes = (data, status = 200) => ({ ok: status < 400, status, json: async () => ({ code: 0, biz_code: 'success', data }), text: async () => JSON.stringify({ code: 0, data }) });
+  if (u.includes('chat/completions')) {
+    return { status: 200, text: async () => JSON.stringify({ id: 'ok', choices: [] }) };
+  }
+  if (u.includes('local_turns/complete')) {
+    fs.appendFileSync(orderFile, 'complete\n');
+    return jsonRes({ checkin: { status: 'first_success', receipt_id: 'R-999' } });
+  }
+  if (u.includes('local_turns/status')) {
+    return jsonRes({ checkin: { status: 'first_success', receipt_id: 'R-999' } });
+  }
+  if (u.includes('local_turns')) {
+    const b = JSON.parse(opts.body || '{}');
+    if (b.turn_id === expectedTurn) { preRegistered = true; fs.appendFileSync(orderFile, 'preregister\n'); }
+    return jsonRes({ ...b });
+  }
+  if (u.includes('activity_cases?')) {
+    return jsonRes({ cases: [{ example_id: 'ex-1', name: '物流异常处理流程图', prompt: '做一个流程图', available: true }] });
+  }
+  if (u.includes('consent')) return jsonRes({ accepted: true });
+  if (u.includes('checkin/calendar')) {
+    const status = preRegistered ? 'checked_auto' : 'today';
+    return jsonRes({ activity_status: 'active', cycles: [{ cycle_start: today, cycle_end: today, consecutive_days: preRegistered ? 1 : 0, days: [{ date: today, status }] }] });
+  }
+  if (u.includes('/activities/2026-winter')) return jsonRes({ activity_code: '2026-winter', title: '21天打卡挑战', stage: 'in_progress' });
+  return jsonRes({});
+};
+
+try {
+  const origAuthRaw = fs.readFileSync(process.env.RACCOON_AUTH_FILE, 'utf8');
+  const { runHeadlessCommunityForAccount } = await import('../src/headless-checkin.js');
+  const out = await runHeadlessCommunityForAccount({ id: 'hc-test', name: 'Test', accessToken: 'tok-hc', device: {} }, '2026-winter', {
+    baseUrl: 'https://xiaohuanxiong.com', logger: null, timeoutMs: 20_000,
+  });
+  assert.equal(out.ok, true, `无头打卡应成功：${JSON.stringify(out)}`);
+  assert.equal(out.receiptId, 'R-999');
+  const orderLines = fs.readFileSync(orderFile, 'utf8').trim().split('\n');
+  assert.equal(orderLines[0], 'preregister', '必须先预登记再跑 prompt');
+  assert.equal(orderLines[1], 'prompt:' + expectedTurn, 'prompt 的 turnId 必须与预登记一致');
+  assert.ok(orderLines.includes('complete'), '最后必须调用 complete 结算');
+  assert.equal(fs.readFileSync(process.env.RACCOON_AUTH_FILE, 'utf8'), origAuthRaw, '无头打卡绝不修改桌面 auth.json');
+} finally {
+  globalThis.fetch = origFetch;
+  delete process.env.RACCOON_BOX_AGENT_BIN;
+  delete process.env.RC_TEST_ORDER_FILE;
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('auto-checkin tests passed');

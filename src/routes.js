@@ -437,18 +437,41 @@ export function createRaccoonRoutesHandler(deps) {
         sendJson(res, 200, deps.autoCheckin?.status?.() ?? { enabled: false });
         return true;
       }
-      if (method === 'POST' && sub === '/checkin/desktop-auto') {
-        if (!deps.autoCheckin) {
-          sendJson(res, 501, { ok: false, message: '自动打卡模块未挂载' });
+      if (method === 'POST' && sub === '/checkin/batch') {
+        if (!deps.autoCheckin?.startCommunityBatch) {
+          sendJson(res, 501, { ok: false, message: '后台打卡模块未挂载' });
           return true;
         }
         const body = await readJsonBody(req).catch(() => ({}));
-        sendJson(res, 200, await deps.autoCheckin.runOnce({
-          force: true,
+        sendJson(res, 200, deps.autoCheckin.startCommunityBatch({
           accountIds: Array.isArray(body.accountIds) ? body.accountIds.map(String) : null,
           activityCode: typeof body.activityCode === 'string' && body.activityCode ? body.activityCode : '2026-winter',
-          includeDaily: body.includeDaily !== false,
-          includeCommunity: body.includeCommunity !== false,
+          includeDaily: body.includeDaily === true,
+        }));
+        return true;
+      }
+      if (method === 'GET' && sub === '/checkin/batch-status') {
+        const tid = queryOf(req.url).get('taskId') || '';
+        sendJson(res, 200, { ok: true, task: deps.autoCheckin?.getCommunityBatch?.(tid) ?? null });
+        return true;
+      }
+      // 保留旧路由路径以兼容外部调用，但内部改为后台异步无头执行并立即返回任务句柄
+      if (method === 'POST' && sub === '/checkin/desktop-auto') {
+        if (!deps.autoCheckin?.startCommunityBatch) {
+          sendJson(res, 501, { ok: false, message: '后台打卡模块未挂载' });
+          return true;
+        }
+        const body = await readJsonBody(req).catch(() => ({}));
+        const includeDaily = body.includeDaily === true;
+        const includeCommunity = body.includeCommunity !== false;
+        if (!includeCommunity && includeDaily) {
+          sendJson(res, 200, await deps.autoCheckin.runDailyNow({ accountIds: Array.isArray(body.accountIds) ? body.accountIds.map(String) : null, force: true }));
+          return true;
+        }
+        sendJson(res, 200, deps.autoCheckin.startCommunityBatch({
+          accountIds: Array.isArray(body.accountIds) ? body.accountIds.map(String) : null,
+          activityCode: typeof body.activityCode === 'string' && body.activityCode ? body.activityCode : '2026-winter',
+          includeDaily,
         }));
         return true;
       }
@@ -479,7 +502,7 @@ export function createRaccoonRoutesHandler(deps) {
           return true;
         }
         const out = await runCommunityCheckinForAccount(account, String(body.activityCode || '2026-winter'), {
-          baseUrl: getConfig().baseUrl, getConfig, logger,
+          baseUrl: getConfig().baseUrl, getConfig, logger, pool,
         });
         const calendar = await pool.checkinCalendar(account.id, out.activityCode || '2026-winter').catch(() => null);
         sendJson(res, 200, { ...out, id: account.id, status: out.ok ? (out.already ? 'already' : 'success') : (out.skipped ? 'skipped' : 'failed'), calendar });
@@ -638,7 +661,7 @@ export function createRaccoonRoutesHandler(deps) {
           }
           case 'checkin-activity': {
             const out = await runCommunityCheckinForAccount(account, String(body.activityCode || '2026-winter'), {
-              baseUrl: getConfig().baseUrl, getConfig, logger,
+              baseUrl: getConfig().baseUrl, getConfig, logger, pool,
             });
             sendJson(res, 200, { ...out, id, status: out.ok ? (out.already ? 'already' : 'success') : (out.skipped ? 'skipped' : 'failed') });
             return true;

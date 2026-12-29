@@ -48,6 +48,7 @@ export const CONFIG_DEFAULTS = Object.freeze({
     autoDailyCheckin: true,
     autoDailyCheckinIntervalMinutes: 180,
     autoDesktopSwitchCheckin: true,
+    headlessConcurrency: 2,
   },
   generation: {
     contextWindow: 200_000,
@@ -204,6 +205,12 @@ export const Config = z.object({
         .boolean()
         .default(CONFIG_DEFAULTS.accounts.autoDesktopSwitchCheckin)
         .description('社区活动打卡自动逐个切换本机桌面客户端到对应账号完成打卡（完成后自动恢复原桌面账号）'),
+      headlessConcurrency: z
+        .number()
+        .min(1)
+        .max(4)
+        .default(CONFIG_DEFAULTS.accounts.headlessConcurrency)
+        .description('后台无头打卡同时执行的账号数（1~4，默认 2）'),
     })
     .default({ ...CONFIG_DEFAULTS.accounts })
     .volatile()
@@ -434,6 +441,7 @@ export function readRaccoonConfig(raw) {
         : [],
       autoDailyCheckin: cleanBool(accounts.autoDailyCheckin, CONFIG_DEFAULTS.accounts.autoDailyCheckin),
       autoDesktopSwitchCheckin: cleanBool(accounts.autoDesktopSwitchCheckin, CONFIG_DEFAULTS.accounts.autoDesktopSwitchCheckin),
+      headlessConcurrency: Math.min(4, Math.max(1, Math.round(cleanNumber(accounts.headlessConcurrency, CONFIG_DEFAULTS.accounts.headlessConcurrency, 1, 4)))),
     },
     generation: {
       contextWindow: cleanNumber(generation.contextWindow, CONFIG_DEFAULTS.generation.contextWindow, 1_000, 4_000_000),

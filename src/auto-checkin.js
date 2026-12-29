@@ -19,20 +19,16 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { ENDPOINTS, isIamToken } from './upstream.js';
 import { modelForbiddenMessageOf } from './accounts.js';
+import { createHeadlessBatchRunner, runHeadlessCommunityForAccount } from './headless-checkin.js';
+import { todayShanghai, communityOriginOf, probeActivity, probeModelPermission } from './checkin-utils.js';
+export { todayShanghai, communityOriginOf, probeActivity, probeModelPermission };
 
 export const DESKTOP_CDP_PORT = Number(process.env.RACCOON_CDP_PORT || 19222);
 export const DEFAULT_ACTIVITY_CODES = ['2026-winter'];
 
-export function todayShanghai(now = Date.now()) {
-  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(now);
-}
 
-export function communityOriginOf(baseUrl) {
-  const raw = String(baseUrl || 'https://xiaohuanxiong.com').replace(/\/+$/, '');
-  if (raw.includes('code-test.xiaohuanxiong.com')) return 'https://community-test.xiaohuanxiong.com';
-  if (raw.includes('pre.xiaohuanxiong.com')) return 'https://community-pre.xiaohuanxiong.com';
-  return 'https://community.xiaohuanxiong.com';
-}
+
+
 
 export function desktopAuthCandidates() {
   const dir = process.env.BOX_AGENT_CONFIG_DIR?.trim();
@@ -106,39 +102,6 @@ async function fetchJson(url, token, { method = 'GET', body, deviceId, timeoutMs
   let parsed = null;
   try { parsed = JSON.parse(text); } catch { parsed = { code: res.status, raw: text.slice(0, 300) }; }
   return { httpStatus: res.status, payload: parsed };
-}
-
-/** 查询单个账号在指定活动下的元信息与今日打卡状态。 */
-export async function probeActivity(token, baseUrl, activityCode, deviceId = '') {
-  const community = communityOriginOf(baseUrl);
-  const today = todayShanghai();
-  const [metaPair, calPair] = await Promise.all([
-    fetchJson(`${community}${ENDPOINTS.activityMetaPath(activityCode)}`, token, { deviceId }).catch(() => null),
-    fetchJson(`${community}${ENDPOINTS.activityCalendarPath(activityCode)}`, token, { deviceId }).catch(() => null),
-  ]);
-  const meta = metaPair?.payload?.data || {};
-  const cal = calPair?.payload?.data || {};
-  const activityStatus = cal.activity_status || (meta.stage === 'in_progress' ? 'active' : (meta.stage || ''));
-  const cycle = (cal.cycles || []).find((c) => (c.days || []).some((d) => d.date === today));
-  const day = (cycle?.days || []).find((d) => d.date === today);
-  const status = day?.status || 'not_found';
-  const done = status === 'checked_auto' || status === 'checked_makeup';
-  const eligible = activityStatus === 'active' && status === 'today';
-  return {
-    activityCode,
-    title: meta.title || meta.name || activityCode,
-    activityStatus,
-    stage: meta.stage || '',
-    startTime: meta.start_time || '',
-    endTime: meta.end_time || '',
-    date: today,
-    status,
-    done,
-    eligible,
-    makeupUsed: cycle?.makeup_used || 0,
-    makeupLimit: cycle?.makeup_limit || 0,
-    consecutiveDays: cycle?.consecutive_days || 0,
-  };
 }
 
 export async function readDailyPoints(token, baseUrl, deviceId = '') {
@@ -643,51 +606,6 @@ async function dismissBlockingPopups(evalJs) {
  * 切号前做一次极轻量模型权限探测（max_tokens=1）：
  * 识别该 token 是否被上游以 403 code=200114「当前请求无权访问模型服务」拒绝。
  */
-export async function probeModelPermission(account, baseUrl, { logger, fetchImpl = fetch } = {}) {
-  const token = account.accessToken;
-  const dev = account.device || {};
-  const headers = {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-    'X-Client-Name': '@raccoon/office-desktop',
-    'X-Client-Platform': `desktop-${dev.os || 'macos'}-${dev.arch || 'arm64'}`,
-    'X-Client-Version': 'v1.3.7',
-  };
-  try {
-    const res = await fetchImpl(`${String(baseUrl || 'https://xiaohuanxiong.com').replace(/\/+$/, '')}${ENDPOINTS.chatCompletions}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ model: 'sn-sensenova-6-9-flash', stream: false, max_tokens: 1, messages: [{ role: 'user', content: '1' }] }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    const text = await res.text();
-    let payload = null;
-    try { payload = JSON.parse(text); } catch {}
-    if (res.status === 200 && !payload?.error) return { ok: true };
-    const code = Number(payload?.error?.code ?? payload?.code ?? 0);
-    const msg = String(payload?.error?.message || payload?.message || text.slice(0, 120));
-    if (res.status === 403 && (code === 200114 || /无权访问模型|模型服务|无权访问该模型/.test(msg))) {
-      logger?.warn?.(`dsh-raccoon: 预检发现 ${account.name || account.phone || account.id} 模型调用被上游 403 拒绝（code=${code || 200114}）`);
-      return {
-        ok: false,
-        kind: 'forbidden',
-        code: code || 200114,
-        message: `该账号模型调用被上游拒绝（403 code=${code || 200114}：${msg}）。它的积分/资料接口正常但模型会话权限异常（原因为导入的令牌会话与设备绑定不一致），需要重新登录一次该手机号恢复模型权限后再打卡`,
-      };
-    }
-    if (code === 1000007 || /积分.*不足|请充值/.test(msg)) {
-      return { ok: false, kind: 'quota', code: 1000007, message: `该账号可用积分不足，模型调用被拒（${msg}），社区案例需扣积分执行` };
-    }
-    if (res.status === 401 || code === 200001 || code === 200003) {
-      return { ok: false, kind: 'auth', message: `该账号登录态已失效（HTTP ${res.status} ${msg}），请重新登录` };
-    }
-    return { ok: true, warning: `模型预检返回 HTTP ${res.status}，仍尝试客户端打卡` };
-  } catch (error) {
-    return { ok: true, warning: `预检网络异常（${error?.message || error}），继续尝试` };
-  }
-}
-
 export function recordModelForbidden(account, pool) {
   const label = '模型调用被拒（200114），需重新登录后打卡';
   if (pool?.update) {
@@ -832,55 +750,8 @@ async function runCommunityOnCurrentDesktopInner(account, activityCode, info, { 
 }
 
 /** 公开入口：对「指定的一个账号」执行社区打卡（全局桌面锁保护）。 */
-export async function runCommunityCheckinForAccount(account, activityCode, { baseUrl, getConfig, logger, switchDesktop = true, skipPrecheck = false, skipModelPrecheck = false, pool } = {}) {
-  return withDesktopLock(async () => {
-    const token = account.accessToken;
-    const deviceId = account.device?.deviceId || '';
-    const code = String(activityCode || '2026-winter');
-    const info = skipPrecheck
-      ? { activityCode: code, title: code, activityStatus: 'active', status: 'today', consecutiveDays: 0, done: false, eligible: true }
-      : await probeActivity(token, baseUrl, code, deviceId).catch((e) => ({
-        activityCode: code, title: code, activityStatus: 'error', status: 'error', done: false, eligible: false, consecutiveDays: 0, message: String(e?.message || e),
-      }));
-    if (info.done) {
-      return { ok: true, already: true, activityCode: code, title: info.title, activityStatus: info.activityStatus, status: info.status, consecutiveDays: info.consecutiveDays, message: `今天已打卡（连续 ${info.consecutiveDays} 天）` };
-    }
-    if (!info.eligible) {
-      const reason = info.activityStatus !== 'active' ? `活动未在进行中（${info.activityStatus || '未知'}）` : `今日状态 ${info.status}`;
-      return { ok: false, skipped: true, activityCode: code, title: info.title, activityStatus: info.activityStatus, status: info.status, consecutiveDays: info.consecutiveDays, message: reason };
-    }
-    if (!skipModelPrecheck) {
-      const mp = await probeModelPermission(account, baseUrl, { logger });
-      if (!mp.ok) {
-        if (mp.kind === 'forbidden') recordModelForbidden(account, pool);
-        return { ok: false, skipped: true, precheckFailed: true, reason: mp.kind, activityCode: code, title: info.title, activityStatus: info.activityStatus, status: info.status, consecutiveDays: info.consecutiveDays, message: mp.message };
-      }
-      clearModelForbidden(account, pool);
-    }
-    const allowSwitch = switchDesktop && (getConfig ? getConfig()?.accounts?.autoDesktopSwitchCheckin !== false : true);
-    const cred = readDesktopCredential();
-    const needSwitch = cred?.accessToken !== token;
-    if (needSwitch && !allowSwitch) {
-      return { ok: false, skipped: true, activityCode: info.activityCode, title: info.title, status: info.status, consecutiveDays: info.consecutiveDays, message: '该账号未登录桌面客户端（当前桌面为另一账号），自动切换桌面账号已关闭' };
-    }
-    const session = needSwitch ? await switchDesktopAccount({ ...account, uid: account.uid || account.id }, { logger }) : null;
-    try {
-      const out = await runOneActivityOnCurrentDesktopInner(token, baseUrl, deviceId, info, { logger });
-      if (out.reason === 'forbidden') recordModelForbidden(account, pool);
-      return out;
-    } finally {
-      if (session) await session.restore().catch(() => null);
-    }
-  });
-}
-
-/** 不持锁的内部原语：在当前桌面已登录该账号的前提下执行积分弹窗领取。 */
-async function runDailyOnCurrentDesktopInner(account, baseUrl, { logger } = {}) {
-  const status = await readDailyClaimStatus(account.accessToken, baseUrl, account.orgCode).catch((e) => ({ status: 'error', claimable: false, points: 0, message: String(e?.message || e) }));
-  if (!status.claimable || status.status !== 'claimable') {
-    return { ok: status.status === 'claimed', status: status.status, points: status.points, message: status.status === 'claimed' ? '今日积分已领取' : (status.message || '今日暂无可领签到积分') };
-  }
-  return runDailyClaimPopupOnDesktop(account, baseUrl, { logger });
+export async function runCommunityCheckinForAccount(account, activityCode, { baseUrl = 'https://xiaohuanxiong.com', getConfig, logger, pool } = {}) {
+  return runHeadlessCommunityForAccount(account, activityCode, { baseUrl, logger });
 }
 
 /** 公开入口：对「指定的一个账号」执行积分每日签到（全局桌面锁保护）。 */
@@ -1048,6 +919,7 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
     community: { running: false, lastRunAt: '', lastResult: null },
   };
   const inFlight = { daily: null, community: null };
+  const headlessRunner = createHeadlessBatchRunner({ getConfig, logger, pool });
   // 自动社区打卡的按日失败预算：防止失败账号每 30 分钟无限弹窗新建草稿
   const failBudget = new Map(); // accountId -> { date, count, lastMessage }
 
@@ -1102,12 +974,12 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
       for (const account of targets) {
         const budget = failBudget.get(account.id);
         if (!force && budget?.date === today && budget.count >= 3) {
-          skippedRows.push({ id: account.id, label: account.name || account.id, community: { ok: false, skipped: true, message: `今日自动打卡已连续失败 ${budget.count} 次，暂停重试（可手动点「打卡」重试）：${budget.lastMessage}` } });
+          skippedRows.push({ id: account.id, label: account.remark || account.phone || account.name || account.id, community: { ok: false, skipped: true, message: `今日自动打卡已连续失败 ${budget.count} 次，暂停重试（可手动点「打卡」重试）：${budget.lastMessage}` } });
           continue;
         }
         const info = await probeActivity(account.accessToken, cfg.baseUrl, activityCode, account.device?.deviceId || '').catch(() => ({ done: false, eligible: false, activityStatus: 'error', status: 'error' }));
         if (!info.eligible || info.done) {
-          skippedRows.push({ id: account.id, label: account.name || account.id, community: info.done ? { ok: true, already: true, status: info.status, message: '今天已打卡' } : { ok: false, skipped: true, message: info.activityStatus !== 'active' ? '活动未在进行中' : `今日状态 ${info.status}` } });
+          skippedRows.push({ id: account.id, label: account.remark || account.phone || account.name || account.id, community: info.done ? { ok: true, already: true, status: info.status, message: '今天已打卡' } : { ok: false, skipped: true, message: info.activityStatus !== 'active' ? '活动未在进行中' : `今日状态 ${info.status}` } });
           continue;
         }
         // 自动轮预检模型权限：若已知 200114 被拒，直接跳过不弹窗（手动强制 force:true 也会走 runBatch 内的预检，给出准确原因）
@@ -1121,7 +993,17 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
 
       let batch = { ok: true, results: [] };
       if (candidates.length > 0) {
-        batch = await runBatchForAccounts(candidates, { activityCode, getConfig, logger, pool, runCommunity: true, runDaily: false });
+        const conc = Math.max(1, Math.min(4, Number(getConfig().accounts?.headlessConcurrency ?? 2) || 2));
+        const batchRes = await headlessRunner.startBatch({ accounts: candidates, activityCode, includeDaily: false, concurrency: conc });
+        await headlessRunner.getInternalPromise?.(batchRes.taskId);
+        // 直接从 headlessRunner 原始任务里取结果
+        const raw = headlessRunner.tasks.get(batchRes.taskId);
+        const rows = [];
+        for (const it of Object.values(raw?.items || {})) {
+          const out = it.result || { ok: false, message: it.message };
+          rows.push({ id: it.accountId, uid: it.accountId, label: it.label, community: { ...out, ok: Boolean(out.ok), message: out.message || it.message } });
+        }
+        batch = { ok: true, results: rows };
         for (const r of batch.results) {
           if (r.community && !r.community.ok && !r.community.already) {
             const prev = failBudget.get(r.id);
@@ -1141,36 +1023,71 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
   }
 
   async function runOnce({ accountIds = null, activityCode = '2026-winter', includeDaily = true, includeCommunity = true, force = true } = {}) {
-    if (!includeDaily && !includeCommunity) return { ok: true, ranAt: new Date().toISOString(), results: [] };
-    // 手动触发（force:true）时合并成一次批量：每个目标账号只切一次桌面，积分与社区案例在同一登录态内依次完成，避免切两轮。
-    if (force && includeDaily && includeCommunity) {
+    // 社区打卡默认走后台无头引擎：不动桌面客户端、不切换桌面账号
+    if (includeCommunity) {
       await pool?.load?.().catch(() => undefined);
       const all = (pool?.list?.() || []).filter((a) => !a.disabled);
       const targets = Array.isArray(accountIds) && accountIds.length > 0 ? all.filter((a) => accountIds.includes(a.id)) : all;
-      if (targets.length === 0) return { ok: false, skipped: true, reason: '没有目标账号', results: [], ranAt: new Date().toISOString() };
-      const batch = await runBatchForAccounts(targets, { activityCode, getConfig, logger, pool, runCommunity: true, runDaily: true });
-      state.daily.running = false;
-      state.community.running = false;
-      state.daily.lastRunAt = batch.ranAt;
-      state.community.lastRunAt = batch.ranAt;
-      state.daily.lastResult = batch;
-      state.community.lastResult = batch;
-      return { ...batch, ok: true };
-    }
-    const merged = [];
-    if (includeDaily) {
-      const r = await runDailyNow({ accountIds, force });
-      merged.push(...(r.results || []));
-    }
-    if (includeCommunity) {
-      const r = await runCommunityNow({ accountIds, activityCode, force });
-      for (const row of (r.results || [])) {
-        const existing = merged.find((m) => m.id === row.id);
-        if (existing) Object.assign(existing, row);
-        else merged.push(row);
+      const activityRows = [];
+      const commTargets = [];
+      for (const a of targets) {
+        const info = await probeActivity(a.accessToken, getConfig().baseUrl, activityCode, a.device?.deviceId || '').catch(() => ({ done: false, eligible: true }));
+        if (info.done) activityRows.push({ id: a.id, uid: a.uid || a.id, label: a.remark || a.phone || a.name || a.id, community: { ok: true, already: true, status: info.status, message: '今天已打卡' } });
+        else commTargets.push(a);
       }
+      const conc = Math.max(1, Math.min(4, Number(getConfig().accounts?.headlessConcurrency ?? 2) || 2));
+      const commResults = new Array(commTargets.length);
+      let cursor = 0;
+      await Promise.all(Array.from({ length: Math.min(conc, commTargets.length || 1) }, async () => {
+        while (cursor < commTargets.length) {
+          const idx = cursor++;
+          const a = commTargets[idx];
+          const out = await runHeadlessCommunityForAccount(a, activityCode, { baseUrl: getConfig().baseUrl, logger }).catch((e) => ({ ok: false, message: String(e?.message || e) }));
+          commResults[idx] = { id: a.id, uid: a.uid || a.id, label: a.remark || a.phone || a.name || a.id, community: out };
+        }
+      }));
+      const commBatch = { results: commResults };
+      const merged = [];
+      for (const r of [...activityRows, ...commBatch.results]) merged.push(r);
+      // 若还需要积分签到，对未领积分的账号再单独跑积分（若只想要纯后台，积分部分保持独立）
+      if (includeDaily) {
+        const dr = await runDailyNow({ accountIds, force }).catch(() => ({ results: [] }));
+        for (const row of (dr.results || [])) {
+          const ex = merged.find((m) => m.id === row.id);
+          if (ex) ex.daily = row.daily;
+          else merged.push(row);
+        }
+      }
+      return { ok: true, engine: 'headless', ranAt: new Date().toISOString(), results: merged };
     }
-    return { ok: true, ranAt: new Date().toISOString(), results: merged };
+    return runDailyNow({ accountIds, force });
+  }
+
+  /** 面板手动触发「后台一键打卡」：立即返回 taskId，不阻塞 HTTP 请求；前端轮询进度。 */
+  function startCommunityBatch({ accountIds = null, activityCode = '2026-winter', includeDaily = false } = {}) {
+    pool?.load?.().catch(() => undefined);
+    const all = (pool?.list?.() || []).filter((a) => !a.disabled);
+    const targets = Array.isArray(accountIds) && accountIds.length > 0 ? all.filter((a) => accountIds.includes(a.id)) : all;
+    if (targets.length === 0) return { ok: false, message: '没有可打卡的目标账号' };
+    const cfg = getConfig();
+    const conc = Math.max(1, Math.min(4, Number(cfg.accounts?.headlessConcurrency ?? 2) || 2));
+    const res = headlessRunner.startBatch({ accounts: targets, activityCode, includeDaily, concurrency: conc });
+    state.community.running = true;
+    const raw = headlessRunner.tasks.get(res.taskId);
+    void raw?.promise?.then((out) => {
+      state.community.running = false;
+      state.community.lastRunAt = new Date().toISOString();
+      const rows = Object.values(raw.items || {}).map((it) => ({
+        id: it.accountId, uid: it.accountId, label: it.label,
+        community: it.result || { ok: it.ok, message: it.message },
+      }));
+      state.community.lastResult = { ok: rows.every((r) => r.community.ok), engine: 'headless', ranAt: state.community.lastRunAt, results: rows };
+    });
+    return { ok: true, engine: 'headless', taskId: res.taskId, total: targets.length, startedCount: res.startedCount, attachedCount: res.attachedCount, task: headlessRunner.getSnapshot(res.taskId) };
+  }
+
+  function getCommunityBatch(taskId = '') {
+    return headlessRunner.getSnapshot(taskId);
   }
 
   function status() {
@@ -1218,5 +1135,5 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
     return () => { clearInterval(dailyTimer); clearInterval(communityTimer); clearTimeout(bootDaily); };
   }
 
-  return { runOnce, runDailyNow, runCommunityNow, status, start };
+  return { runOnce, runDailyNow, runCommunityNow, startCommunityBatch, getCommunityBatch, status, start };
 }
