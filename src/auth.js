@@ -175,7 +175,10 @@ export function createLoginManager({ upstream, pool, getConfig, logger }) {
       if (accessToken === '') {
         throw new UpstreamError('授权响应缺少 access_token', { code: UPSTREAM_CODE.INVALID_RESPONSE });
       }
-      const refreshToken = String(data.refresh_token || data.refreshToken || '').trim();
+      // 官方 IAM 登录会在 refresh_token 字段里回填与 access_token 完全相同的 JWT，
+      // 这不是真正的续期凭据（官方客户端同样将其丢弃），必须过滤，否则会误标「可持久保活」。
+      const rawRefreshToken = String(data.refresh_token || data.refreshToken || '').trim();
+      const refreshToken = rawRefreshToken && rawRefreshToken !== accessToken ? rawRefreshToken : '';
       const expiresAt = tokenExpiry(accessToken) || Math.floor(Date.now() / 1000) + 3_600;
 
       const infoPayload = await upstream.json(ENDPOINTS.userInfo, {

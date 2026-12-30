@@ -73,12 +73,14 @@ await t('目录：只取 chat 类、含内部模型、能力字段正确', async
   assert.deepEqual(glm.inputModalities, ['text']);
 });
 
-await t('resolveModel 暴露上下文、默认输出与四档思考', async () => {
+await t('resolveModel 暴露上游最大上下文、最大输出与真实标签档位', async () => {
   const { adapter } = build();
   const resolved = await adapter.resolveModel('raccoon', 'glm-5');
   assert.equal(resolved.context.contextWindow, 200000);
   assert.equal(resolved.defaultMaxTokens, 32768);
   assert.deepEqual(resolved.reasoning.efforts.map((e) => e.id), ['none', 'minimal', 'low', 'medium', 'high']);
+  // 选择器看的 resolveModel 保持干净（不含兼容旧会话的额外项）
+  assert.ok(!resolved.reasoning.efforts.some((e) => e.id === 'xhigh' && false));
 });
 
 await t('未知模型 → UNKNOWN_MODEL', async () => {
@@ -119,7 +121,7 @@ await t('请求体与请求头：model 直传、带会话与 turn 头、无 reas
   const body = call.body;
   assert.equal(body.model, 'glm-5');
   assert.equal(body.stream, true);
-  assert.equal(body.raccoon_thinking_level, 'level_4');
+  assert.equal(body.raccoon_thinking_level, 'level_4', '选择器选 high 时该模型 high 映射上游 level_4 并原样发送');
   assert.equal(body.reasoning_effort, undefined);
   assert.equal(body.tools[0].function.name, 'lookup');
   assert.equal(call.headers['user-agent'], 'AsyncOpenAI/Python 2.8.0');

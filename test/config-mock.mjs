@@ -79,11 +79,20 @@ t('站点地址规范化', () => {
   assert.equal(normalizeBaseUrl('file:///etc/passwd').error, 'unsupported-protocol');
 });
 
-t('思考档位映射规范化', () => {
-  const cfg = readRaccoonConfig({ reasoning: { effortMap: { HIGH: ' LEVEL_4 ', bad: '' } } });
-  assert.equal(cfg.reasoning.effortMap.high, 'level_4');
-  assert.equal(cfg.reasoning.effortMap.bad, undefined);
-  assert.equal(cfg.reasoning.effortMap.medium, 'level_3');
+t('思考档位/上下文/输出不支持自定义覆盖（旧配置透传也不再生效）', () => {
+  const cfg = readRaccoonConfig({
+    reasoning: { enabled: false, effortMap: { high: 'level_1' } },
+    generation: { contextWindow: 1000, maxOutputTokens: 128, defaultEffort: 'xhigh', sendMaxTokens: false },
+    catalog: { contextWindowOverride: 999, modelContextWindows: { m: 1 }, modelEfforts: { m: 'low' } },
+  });
+  assert.deepEqual(cfg.reasoning, {});
+  assert.deepEqual(cfg.catalog.disabledModels, []);
+  assert.equal(cfg.catalog.contextWindowOverride, undefined);
+  assert.equal(cfg.catalog.modelContextWindows, undefined);
+  assert.equal(cfg.catalog.modelEfforts, undefined);
+  assert.equal(cfg.generation.maxOutputTokens, undefined);
+  assert.equal(cfg.generation.defaultEffort, undefined);
+  assert.equal(cfg.generation.contextWindow, undefined);
 });
 
 t('Config schema 字段齐备', () => {

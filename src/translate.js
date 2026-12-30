@@ -8,15 +8,7 @@
  * （由网关按官方档位规范化），其余全部走标准 OpenAI 字段。
  */
 
-/** 把 DSH 的 ReasoningEffortId 规范成小写字符串。 */
-function normEffort(value) {
-  return typeof value === 'string' ? value.trim().toLowerCase() : '';
-}
-
-/** 该 DSH 档位是否表示「不思考」。 */
-function isOffEffort(effort) {
-  return effort === 'none' || effort === 'off' || effort === 'minimal-off';
-}
+import { resolveThinkingLevel } from './catalog.js';
 
 /** 取块数组的纯文本（跳过非文本块）。 */
 export function blocksText(blocks) {
@@ -150,35 +142,22 @@ export function buildChatBody({ model, options, cfg, entry, imageUrls, systemTex
     }));
   }
 
+  // 最大输出默认取该模型目录下发的最大值；调用方显式给出更小 maxTokens 时按其值（仍不超过模型上限）。
   const maxTokens = typeof options.maxTokens === 'number' && options.maxTokens > 0 ? Math.round(options.maxTokens) : undefined;
-  if (cfg.generation.sendMaxTokens) {
-    const fallback = cfg.generation.maxOutputTokens > 0 ? cfg.generation.maxOutputTokens : undefined;
-    const cap = entry?.maxOutputTokens && entry.maxOutputTokens > 0 ? entry.maxOutputTokens : undefined;
-    let value = maxTokens ?? fallback;
-    if (value !== undefined && cap !== undefined) value = Math.min(value, cap);
-    if (value !== undefined) body.max_tokens = value;
-  } else if (maxTokens !== undefined) {
-    body.max_tokens = maxTokens;
-  }
+  const cap = entry?.maxOutputTokens && entry.maxOutputTokens > 0 ? entry.maxOutputTokens : undefined;
+  const value = cap !== undefined ? (maxTokens !== undefined ? Math.min(maxTokens, cap) : cap) : maxTokens;
+  if (value !== undefined) body.max_tokens = value;
 
   const temperature = typeof options.temperature === 'number' ? options.temperature : cfg.generation.temperature;
   if (typeof temperature === 'number' && Number.isFinite(temperature)) body.temperature = temperature;
 
   if (Array.isArray(options.stop) && options.stop.length > 0) body.stop = options.stop.slice(0, 8);
 
-  if (cfg.reasoning.enabled) {
-    const requested = normEffort(options.reasoningEffort);
-    let effort = requested || normEffort(entry?.defaultEffort) || cfg.generation.defaultEffort;
-    if (effort !== '') {
-      const supported = Array.isArray(entry?.efforts) && entry.efforts.length > 0 ? entry.efforts : null;
-      if (supported !== null && !supported.includes(effort) && entry?.defaultEffort && supported.includes(entry.defaultEffort)) {
-        effort = entry.defaultEffort;
-      }
-      const usableNow = supported === null || supported.includes(effort);
-      const mapped = usableNow ? cfg.reasoning.effortMap[effort] : undefined;
-      // 官方只认私有字段 raccoon_thinking_level；标准 reasoning_effort 会被上游剥离。
-      if (usableNow && typeof mapped === 'string' && mapped !== '') body.raccoon_thinking_level = mapped;
-    }
+  // 思考档位：只认选择器传来的档位并原样映射为该模型的上游 value（level_1…level_5 / off）。
+  // 不读取任何 defaultEffort / modelEfforts / effortMap 自定义配置。
+  const level = resolveThinkingLevel(entry, options.reasoningEffort);
+  if (level !== '') {
+    body.raccoon_thinking_level = level;
   }
 
   return body;

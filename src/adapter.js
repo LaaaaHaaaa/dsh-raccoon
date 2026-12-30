@@ -91,6 +91,15 @@ export class RaccoonAdapter extends LlmAdapter {
 
   async prepareCall(provider, model, signal) {
     const resolved = await this.resolveModel(provider, model, signal);
+    // 选择器列表（resolveModel）保持干净；此处仅为运行时校验额外接纳旧会话遗留的 DSH 档位名，
+    // 实际发送给上游时 buildChatBody 会统一映射为该模型真实的 level_1…level_5 / off。
+    if (resolved.reasoning && Array.isArray(resolved.reasoning.efforts)) {
+      const existing = new Set(resolved.reasoning.efforts.map((e) => e.id));
+      const extra = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
+        .filter((id) => !existing.has(id))
+        .map((id) => ({ id, name: id }));
+      resolved.reasoning = { ...resolved.reasoning, efforts: [...resolved.reasoning.efforts, ...extra] };
+    }
     return { model: resolved, stream: (options) => this.#dispatch(options) };
   }
 

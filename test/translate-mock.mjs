@@ -24,6 +24,8 @@ const entry = {
   supportsImages: false,
   supportsReasoning: true,
   efforts: ['low', 'medium', 'high', 'xhigh'],
+  effortToLevel: { low: 'level_2', medium: 'level_3', high: 'level_4', xhigh: 'level_5' },
+  defaultEffort: 'low',
   maxOutputTokens: 8192,
 };
 
@@ -133,31 +135,34 @@ await t('工具声明映射为 OpenAI function 格式', () => {
   });
 });
 
-await t('max_tokens 取 min(调用方, 模型上限)，可整体关闭', () => {
-  assert.equal(buildChatBody({ ...base(), options: { messages: [], maxTokens: 9999 } }).max_tokens, 8192);
-  assert.equal(buildChatBody({ ...base(), options: { messages: [], maxTokens: 100 } }).max_tokens, 100);
-  const noSend = readRaccoonConfig({ generation: { sendMaxTokens: false, maxOutputTokens: 8192 } });
-  assert.equal(buildChatBody({ ...base(), cfg: noSend, options: { messages: [] } }).max_tokens, undefined);
-  assert.equal(buildChatBody({ ...base(), cfg: noSend, options: { messages: [], maxTokens: 256 } }).max_tokens, 256);
+await t('max_tokens 默认取模型最大上限；调用方显式更小值时取 min（忽略自定义 maxOutputTokens/sendMaxTokens）', () => {
+  const cap = { ...entry, maxOutputTokens: 100000 };
+  assert.equal(buildChatBody({ ...base(), entry: cap, options: { messages: [] } }).max_tokens, 100000, '未指定 maxTokens 时默认发模型最大值');
+  assert.equal(buildChatBody({ ...base(), entry: cap, options: { messages: [], maxTokens: 999999 } }).max_tokens, 100000);
+  assert.equal(buildChatBody({ ...base(), entry: cap, options: { messages: [], maxTokens: 100 } }).max_tokens, 100);
+  const legacyCfg = readRaccoonConfig({ generation: { sendMaxTokens: false, maxOutputTokens: 32768 } });
+  assert.equal(buildChatBody({ ...base(), cfg: legacyCfg, entry: cap, options: { messages: [] } }).max_tokens, 100000, '旧配置里的 maxOutputTokens/sendMaxTokens 不再生效');
 });
 
-await t('思考档位只发私有字段 raccoon_thinking_level', () => {
-  const on = buildChatBody({ ...base(), options: { messages: [], reasoningEffort: 'high' } });
-  assert.equal(on.raccoon_thinking_level, 'level_4');
-  assert.equal(on.reasoning_effort, undefined, '标准字段会被上游剥离，不应下发');
+await t('思考档位按选择器选择透传对应的上游 raccoon_thinking_level value', () => {
+  const model = { ...entry, efforts: ['none', 'minimal', 'medium', 'xhigh'], effortToLevel: { none: 'off', minimal: 'level_1', medium: 'level_3', xhigh: 'level_5' }, defaultEffort: 'minimal' };
+  const bodyFor = (ef) => buildChatBody({ ...base(), entry: model, options: { messages: [], ...(ef === undefined ? {} : { reasoningEffort: ef }) } });
 
-  // 模型不支持该档位 → 不下发
-  const unsupported = buildChatBody({ ...base(), options: { messages: [], reasoningEffort: 'max' } });
-  assert.equal(unsupported.raccoon_thinking_level, undefined);
+  assert.equal(bodyFor('xhigh').raccoon_thinking_level, 'level_5');
+  assert.equal(bodyFor('medium').raccoon_thinking_level, 'level_3');
+  assert.equal(bodyFor('none').raccoon_thinking_level, 'off');
+  assert.equal(bodyFor(undefined).raccoon_thinking_level, 'level_1', '未显式选时发上游模型默认档位 level_1');
+  assert.equal(bodyFor('high').raccoon_thinking_level, 'level_3', '旧会话遗留 high 平滑映射到最近支持档位');
+  assert.equal(bodyFor('low').raccoon_thinking_level, 'level_1');
+  assert.equal(bodyFor('xhigh').reasoning_effort, undefined, '只发 raccoon_thinking_level 私有字段');
 
-  const disabled = buildChatBody({ ...base(), cfg: readRaccoonConfig({ reasoning: { enabled: false } }), options: { messages: [], reasoningEffort: 'high' } });
-  assert.equal(disabled.raccoon_thinking_level, undefined);
+  // 忽略旧的 generation.defaultEffort / modelEfforts 自定义配置
+  const cfgLegacy = readRaccoonConfig({ generation: { defaultEffort: 'xhigh' }, catalog: { modelEfforts: { [model.id]: 'xhigh' } } });
+  assert.equal(buildChatBody({ ...base(), cfg: cfgLegacy, entry: model, options: { messages: [] } }).raccoon_thinking_level, 'level_1');
 
-  const medium = buildChatBody({ ...base(), options: { messages: [], reasoningEffort: 'medium' } });
-  assert.equal(medium.raccoon_thinking_level, 'level_3');
-
-  const fallback = buildChatBody({ ...base(), cfg: readRaccoonConfig({ generation: { defaultEffort: 'low' } }), options: { messages: [] } });
-  assert.equal(fallback.raccoon_thinking_level, 'level_2');
+  // 不支持思考的模型（efforts 为空）绝不发 raccoon_thinking_level
+  const nonThinking = { ...entry, efforts: [] };
+  assert.equal(buildChatBody({ ...base(), entry: nonThinking, options: { messages: [], reasoningEffort: 'xhigh' } }).raccoon_thinking_level, undefined);
 });
 
 await t('temperature / stop / stream_options', () => {

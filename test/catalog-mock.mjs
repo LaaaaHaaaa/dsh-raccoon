@@ -78,33 +78,50 @@ await t('disabledModels 不暴露给选择器', async () => {
   assert.ok(entries.some((e) => e.id === 'vl-2'));
 });
 
-await t('上下文覆盖：统一 1M 与单模型覆盖优先于上游 512k', async () => {
+await t('上下文与最大输出一律取上游最大值，忽略自定义覆盖配置', async () => {
   const { normalizeModel } = await import('../src/catalog.js');
   const cfg = readRaccoonConfig({
+    generation: { contextWindow: 1000, maxOutputTokens: 128 },
     catalog: { contextWindowOverride: 1048576, modelContextWindows: { 'glm-5': 300000 } },
   });
-  const up = (id, cw) => ({ model_name: id, params: { context_window: cw } });
-  assert.equal(normalizeModel(up('glm-5', 512000), cfg).contextWindow, 300000);
-  assert.equal(normalizeModel(up('vl-2', 512000), cfg).contextWindow, 1048576);
-  assert.equal(normalizeModel(up('vl-2', 512000), readRaccoonConfig({})).contextWindow, 512000);
+  const up = (id, cw) => ({ model_name: id, params: { context_window: cw, max_tokens: 100000 } });
+  assert.equal(normalizeModel(up('glm-5', 512000), cfg).contextWindow, 512000);
+  assert.equal(normalizeModel(up('glm-5', 512000), cfg).maxOutputTokens, 100000);
+  assert.equal(normalizeModel(up('vl-2', 131072), cfg).contextWindow, 131072);
 });
 
-await t('推理强度：按模型默认档位夹取到支持列表，显式配置优先生效', async () => {
-  const { normalizeModel, nearestSupportedEffort } = await import('../src/catalog.js');
-  // 模型只支持 Minimal/Medium/Max（不可关闭思考）
-  const params = { raccoon_thinking: { managed: true, supported: true, can_disable: false, display_levels: [{ value: 'level_1', label: 'Minimal' }, { value: 'level_3', label: 'Medium' }, { value: 'level_5', label: 'Max' }] } };
-  assert.deepEqual(nearestSupportedEffort(['minimal', 'medium', 'xhigh'], 'high'), 'medium');
-  assert.deepEqual(nearestSupportedEffort(['minimal', 'low', 'high', 'xhigh'], 'medium'), 'low');
-  assert.deepEqual(nearestSupportedEffort(['minimal', 'medium', 'xhigh'], 'none'), 'minimal');
-  const mGlobal = normalizeModel({ model_name: 'm1', params }, readRaccoonConfig({ generation: { defaultEffort: 'low' } }));
-  assert.deepEqual(mGlobal.efforts, ['minimal', 'medium', 'xhigh']);
-  assert.equal(mGlobal.defaultEffort, 'minimal');
-  const mPerModel = normalizeModel({ model_name: 'm1', params }, readRaccoonConfig({
-    generation: { defaultEffort: 'high' },
-    catalog: { modelEfforts: { m1: 'medium' } },
-  }));
-  assert.equal(mPerModel.defaultEffort, 'medium');
+await t('推理强度：显示名用上游 label、发送值用上游 value，默认取上游 default_level，不受自定义默认覆盖', async () => {
+  const { normalizeModel, resolveThinkingLevel } = await import('../src/catalog.js');
+  // Kimi 型：Minimal / Medium / Max，不可关闭，默认 level_1
+  const kimiParams = { raccoon_thinking: { managed: true, supported: true, can_disable: false, display_levels: [{ value: 'level_1', label: 'Minimal' }, { value: 'level_3', label: 'Medium' }, { value: 'level_5', label: 'Max' }], default_level: 'level_1' } };
+  const kimi = normalizeModel({ model_name: 'kimi', params: kimiParams }, readRaccoonConfig({ generation: { defaultEffort: 'high' }, catalog: { modelEfforts: { kimi: 'high' } } }));
+  assert.deepEqual(kimi.efforts, ['minimal', 'medium', 'xhigh']);
+  assert.equal(kimi.defaultEffort, 'minimal', '忽略自定义 defaultEffort/modelEfforts，用上游默认');
+  const kimiResolved = catalogResolved(kimi);
+  assert.deepEqual(kimiResolved.reasoning.efforts.map((e) => e.name), ['Minimal', 'Medium', 'Max']);
+  assert.equal(kimiResolved.reasoning.defaultEffort, 'minimal');
+  assert.equal(kimiResolved.defaultMaxTokens, undefined);
+  // 选择器选的 xhigh 发 level_5；旧会话遗留的 high 夹取到最近档位（medium）
+  assert.equal(resolveThinkingLevel(kimi, 'xhigh'), 'level_5');
+  assert.equal(resolveThinkingLevel(kimi, 'high'), 'level_3');
+  assert.equal(resolveThinkingLevel(kimi, undefined), 'level_1');
+
+  // SenseNova 型：label 是 Low/High/Max，选择器显示必须叫 Low/High/Max，而发 level_1/3/5
+  const snParams = { raccoon_thinking: { managed: true, supported: true, can_disable: true, display_levels: [{ value: 'level_1', label: 'Low' }, { value: 'level_3', label: 'High' }, { value: 'level_5', label: 'Max' }], default_level: 'off' } };
+  const sn = normalizeModel({ model_name: 'sn', params: snParams }, readRaccoonConfig({}));
+  const snResolved = catalogResolved(sn);
+  assert.deepEqual(snResolved.reasoning.efforts.map((e) => e.name), ['关闭', 'Low', 'High', 'Max']);
+  assert.equal(resolveThinkingLevel(sn, 'none'), 'off');
+  assert.equal(resolveThinkingLevel(sn, 'low'), 'level_1', '旧会话遗留的 low 映射到最近非关闭档位 level_1');
 });
+
+function catalogResolved(entry) {
+  return {
+    context: { contextWindow: entry.contextWindow },
+    ...(entry.maxOutputTokens > 0 ? { defaultMaxTokens: entry.maxOutputTokens } : {}),
+    ...(entry.efforts.length > 0 ? { reasoning: { efforts: entry.efforts.map((id) => ({ id, name: entry.labels?.[id] ?? id })), ...(entry.defaultEffort ? { defaultEffort: entry.defaultEffort } : {}) } } : {}),
+  };
+}
 
 await t('思考档位按 raccoon_thinking 归一（含 can_disable）', async () => {
   const cfg = readRaccoonConfig({});
@@ -138,8 +155,7 @@ await t('能力与上下文来自目录', async () => {
   const resolved = catalog.toResolvedModel(entries.find((e) => e.id === 'glm-5'), readRaccoonConfig({}));
   assert.equal(resolved.context.contextWindow, 200000);
   assert.equal(resolved.defaultMaxTokens, 32768);
-  assert.equal(resolved.reasoning.efforts.length, 6);
-});
+  assert.equal(resolved.reasoning.efforts.length, 6);});
 
 await t('images.mode=off 时对 DSH 声明 text-only', async () => {
   const { catalog } = build({ config: { images: { mode: 'off' } } });

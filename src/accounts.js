@@ -96,6 +96,21 @@ export function computeExpiringBatches(items, balance, now = Date.now()) {
   return alive.sort((a, b) => a.expiresAt - b.expiresAt);
 }
 
+/** 判定是否为真实的续期凭据：非空、非 access_token 自身副本。 */
+function hasRealRefreshToken(account) {
+  const rt = typeof account?.refreshToken === 'string' ? account.refreshToken.trim() : '';
+  const at = typeof account?.accessToken === 'string' ? account.accessToken.trim() : '';
+  return rt !== '' && rt !== at;
+}
+
+function sanitizeAccountTokens(account) {
+  if (!account || typeof account !== 'object') return account;
+  if (!hasRealRefreshToken(account) && account.refreshToken) {
+    return { ...account, refreshToken: '' };
+  }
+  return account;
+}
+
 /** 账号记录 → 面板安全视图（绝不带令牌）。 */
 export function toAccountView(account) {
   const nowMs = Date.now();
@@ -134,8 +149,8 @@ export function toAccountView(account) {
     expiresAt: account.expiresAt ?? 0,
     expiresAssumed: account.expiresAssumed === true,
     expiresInSec,
-    hasRefreshToken: typeof account.refreshToken === 'string' && account.refreshToken !== '',
-    iam: (account.refreshToken ?? '') === '',
+    hasRefreshToken: hasRealRefreshToken(account),
+    iam: !hasRealRefreshToken(account),
     createdAt: account.createdAt ?? 0,
     lastUsedAt: account.lastUsedAt ?? 0,
     lastRefreshAt: account.lastRefreshAt ?? 0,
@@ -299,7 +314,7 @@ export function createAccountPool({
         const fileData = fileStore.read();
         const staged = Array.isArray(fileData.accounts) ? fileData.accounts : [];
         if (staged.length > 0) {
-          accounts = staged.map((account) => ({ ...account, device: normalizeDeviceProfile(account.device) }));
+          accounts = staged.map((account) => sanitizeAccountTokens({ ...account, device: normalizeDeviceProfile(account.device) }));
           await writePool({ version: 1, accounts });
           loaded = true;
           logger?.info?.(`dsh-raccoon: 已把本机文件里的 ${staged.length} 个账号迁入 DSH 凭据库`);
@@ -308,7 +323,7 @@ export function createAccountPool({
       }
       accounts = (Array.isArray(pool.accounts) ? pool.accounts : [])
         .filter((account) => account !== null && typeof account === 'object' && typeof account.id === 'string' && account.id !== '')
-        .map((account) => ({ ...account, device: normalizeDeviceProfile(account.device) }));
+        .map((account) => sanitizeAccountTokens({ ...account, device: normalizeDeviceProfile(account.device) }));
       loaded = true;
       return accounts;
     })().finally(() => {
@@ -330,6 +345,7 @@ export function createAccountPool({
 
   async function upsert(credential) {
     await load();
+    credential = sanitizeAccountTokens(credential);
     const snapshot = JSON.parse(JSON.stringify(accounts));
     const index = accounts.findIndex((account) => account.id === credential.id || (credential.uid && account.uid === credential.uid));
     if (index === -1) {
@@ -573,7 +589,7 @@ export function createAccountPool({
     if (cfg.accounts.autoKeepAlive === false || account.disabled) return false;
     // 判定标准是「有没有 refresh_token」，不是令牌的 iss：
     // 官方现在连个人号也签 `iss=.../iam`，但它同样可能带 refresh_token。
-    if (typeof account.refreshToken !== 'string' || account.refreshToken === '') return false;
+    if (!hasRealRefreshToken(account)) return false;
     const expiresAt = Number(account.expiresAt ?? 0);
     if (!Number.isFinite(expiresAt) || expiresAt <= 0) return false;
     const margin = (cfg.accounts.refreshBeforeExpiryMinutes ?? 0) * 60;
@@ -608,7 +624,8 @@ export function createAccountPool({
       if (accessToken === '') {
         throw new UpstreamError('刷新令牌的响应缺少 access_token', { code: UPSTREAM_CODE.INVALID_RESPONSE });
       }
-      const refreshToken = String(data.refresh_token || data.refreshToken || account.refreshToken).trim();
+      const rawNextRt = String(data.refresh_token || data.refreshToken || '').trim();
+      const refreshToken = rawNextRt && rawNextRt !== accessToken ? rawNextRt : (rawNextRt === accessToken ? '' : (hasRealRefreshToken(account) ? account.refreshToken : ''));
       const expiresAt = tokenExpiry(accessToken) || Math.floor(Date.now() / 1000) + 3_600;
       const next = {
         ...account,
@@ -863,7 +880,7 @@ export function createAccountPool({
         steps.push('verify');
       } catch (error) {
         const authProblem = error?.code === UPSTREAM_CODE.ACCOUNT_SIGN_IN_REQUIRED || error?.code === UPSTREAM_CODE.ACCOUNT_TOKEN_INVALID;
-        if (authProblem && !refreshed && (account.refreshToken ?? '') !== '') {
+        if (authProblem && !refreshed && hasRealRefreshToken(account)) {
           await refresh(id, { force: true });
           await syncUserInfo(id);
           steps.push('refresh-after-401', 'verify');
@@ -899,7 +916,7 @@ export function createAccountPool({
         lastAliveMessage: message,
         lastError: message,
         // 确认凭据被拒且无法自动续期：选号时按不可用处理（不再反复挑中打 401）
-        ...(authProblem && (account.refreshToken ?? '') === ''
+        ...(authProblem && !hasRealRefreshToken(account)
           ? { lastProbe: { outcome: 'rejected', message, atMs: Date.now() } }
           : {}),
       });

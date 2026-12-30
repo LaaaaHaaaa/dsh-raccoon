@@ -195,6 +195,8 @@ export function createRaccoonRoutesHandler(deps) {
         supportsToolCall: entry.supportsToolCall,
         visible: entry.visible,
         efforts: entry.efforts,
+        labels: entry.labels ?? {},
+        maxOutputTokens: entry.maxOutputTokens,
         defaultEffort: entry.defaultEffort,
       })),
       totals,
@@ -212,11 +214,7 @@ export function createRaccoonRoutesHandler(deps) {
       lowPointsThreshold: cfg.panel.lowPointsThreshold,
       autoSelect: cfg.accounts.autoSelect,
       catalogError: catalog.error()?.message ?? '',
-      catalogConfig: {
-        contextWindowOverride: cfg.catalog.contextWindowOverride ?? 0,
-        modelContextWindows: cfg.catalog.modelContextWindows ?? {},
-        modelEfforts: cfg.catalog.modelEfforts ?? {},
-      },
+      catalogConfig: {},
       lastSyncAt,
       login: { callbackPort: cfg.login.callbackPort, sessionTtlMinutes: cfg.login.sessionTtlMinutes },
     };

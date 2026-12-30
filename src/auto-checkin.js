@@ -755,6 +755,11 @@ export async function runCommunityCheckinForAccount(account, activityCode, { bas
 }
 
 /** 公开入口：对「指定的一个账号」执行积分每日签到（全局桌面锁保护）。 */
+/** 不持锁的内部原语：在当前桌面已登录该账号的前提下，通过客户端弹窗领取积分。 */
+async function runDailyOnCurrentDesktopInner(account, baseUrl, { logger } = {}) {
+  return runDailyClaimPopupOnDesktop(account, baseUrl, { logger });
+}
+
 export async function runDailyClaimForAccount(account, { upstream, getConfig, logger, switchDesktop = true, onCurrentDesktop = false } = {}) {
   return withDesktopLock(async () => {
     const baseUrl = getConfig ? getConfig().baseUrl : 'https://xiaohuanxiong.com';
@@ -929,30 +934,47 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
     if (!cfg.enabled) return { ok: false, skipped: true, reason: '插件已停用' };
     if (!force && cfg.accounts?.autoDailyCheckin === false) return { ok: true, skipped: true, reason: '积分自动签到已关闭' };
 
-    inFlight.daily = (async () => {
-      state.daily.running = true;
-      await pool?.load?.().catch(() => undefined);
-      const all = (pool?.list?.() || []).filter((a) => !a.disabled);
-      const targets = Array.isArray(accountIds) && accountIds.length > 0 ? all.filter((a) => accountIds.includes(a.id)) : all;
-      if (targets.length === 0) return { ok: false, skipped: true, reason: '没有目标账号', results: [] };
-      // 先用 HTTP 查一遍，只有确有「可领且未领」的号才唤起桌面客户端
-      const baseUrl = cfg.baseUrl || 'https://xiaohuanxiong.com';
-      const needClaim = [];
-      const summaryResults = [];
-      for (const account of targets) {
-        const st = await readDailyClaimStatus(account.accessToken, baseUrl, account.orgCode).catch((e) => ({ status: 'error', claimable: false, points: 0 }));
-        if (st.claimable) needClaim.push(account);
-        else summaryResults.push({ id: account.id, uid: account.uid || account.id, label: account.name || account.id, daily: { ok: st.status === 'claimed', status: st.status, points: st.points, message: st.status === 'claimed' ? '今日积分已领取' : '今日不可领' } });
+    const execDaily = async () => {
+      try {
+        state.daily.running = true;
+        await Promise.resolve(pool?.load?.()).catch(() => undefined);
+        const all = (pool?.list?.() || []).filter((a) => !a.disabled);
+        const targets = Array.isArray(accountIds) && accountIds.length > 0 ? all.filter((a) => accountIds.includes(a.id)) : all;
+        if (targets.length === 0) {
+          const empty = { ok: false, skipped: true, reason: '没有目标账号', results: [] };
+          state.daily.lastRunAt = new Date().toISOString();
+          state.daily.lastResult = empty;
+          return empty;
+        }
+        const baseUrl = cfg.baseUrl || 'https://xiaohuanxiong.com';
+        const needClaim = [];
+        const summaryResults = [];
+        for (const account of targets) {
+          const st = await readDailyClaimStatus(account.accessToken, baseUrl, account.orgCode).catch(() => ({ status: 'error', claimable: false, points: 0 }));
+          if (st.claimable) needClaim.push(account);
+          else summaryResults.push({ id: account.id, uid: account.uid || account.id, label: account.name || account.id, daily: { ok: st.status === 'claimed', status: st.status, points: st.points, message: st.status === 'claimed' ? '今日积分已领取' : '今日不可领' } });
+        }
+        if (needClaim.length > 0) {
+          const batch = await runBatchForAccounts(needClaim, { getConfig, logger, pool, runCommunity: false, runDaily: true });
+          summaryResults.push(...(batch.results || []));
+        }
+        const out = { ok: true, ranAt: new Date().toISOString(), results: summaryResults };
+        state.daily.lastRunAt = out.ranAt;
+        state.daily.lastResult = out;
+        return out;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger?.warn?.(`dsh-raccoon: 自动积分签到异常（已拦截，不影响宿主）：${message}`);
+        const out = { ok: false, skipped: true, ranAt: new Date().toISOString(), message, results: [] };
+        state.daily.lastRunAt = out.ranAt;
+        state.daily.lastResult = out;
+        return out;
+      } finally {
+        state.daily.running = false;
+        inFlight.daily = null;
       }
-      if (needClaim.length > 0) {
-        const batch = await runBatchForAccounts(needClaim, { getConfig, logger, pool, runCommunity: false, runDaily: true });
-        summaryResults.push(...batch.results);
-      }
-      const out = { ok: true, ranAt: new Date().toISOString(), results: summaryResults };
-      state.daily.lastRunAt = out.ranAt;
-      state.daily.lastResult = out;
-      return out;
-    })().finally(() => { state.daily.running = false; inFlight.daily = null; });
+    };
+    inFlight.daily = execDaily();
     return inFlight.daily;
   }
 
@@ -962,9 +984,10 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
     if (!cfg.enabled) return { ok: false, skipped: true, reason: '插件已停用' };
     if (!force && cfg.accounts?.autoWinterCheckin !== true) return { ok: true, skipped: true, reason: '社区自动打卡已关闭' };
 
-    inFlight.community = (async () => {
+    const execCommunity = async () => {
+      try {
       state.community.running = true;
-      await pool?.load?.().catch(() => undefined);
+      await Promise.resolve(pool?.load?.()).catch(() => undefined);
       const all = (pool?.list?.() || []).filter((a) => !a.disabled);
       const targets = Array.isArray(accountIds) && accountIds.length > 0 ? all.filter((a) => accountIds.includes(a.id)) : all;
       const today = todayShanghai();
@@ -1018,14 +1041,26 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
       state.community.lastRunAt = out.ranAt;
       state.community.lastResult = out;
       return out;
-    })().finally(() => { state.community.running = false; inFlight.community = null; });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger?.warn?.(`dsh-raccoon: 自动社区打卡异常（已拦截，不影响宿主）：${message}`);
+        const out = { ok: false, skipped: true, ranAt: new Date().toISOString(), message, results: [] };
+        state.community.lastRunAt = out.ranAt;
+        state.community.lastResult = out;
+        return out;
+      } finally {
+        state.community.running = false;
+        inFlight.community = null;
+      }
+    };
+    inFlight.community = execCommunity();
     return inFlight.community;
   }
 
   async function runOnce({ accountIds = null, activityCode = '2026-winter', includeDaily = true, includeCommunity = true, force = true } = {}) {
     // 社区打卡默认走后台无头引擎：不动桌面客户端、不切换桌面账号
     if (includeCommunity) {
-      await pool?.load?.().catch(() => undefined);
+      await Promise.resolve(pool?.load?.()).catch(() => undefined);
       const all = (pool?.list?.() || []).filter((a) => !a.disabled);
       const targets = Array.isArray(accountIds) && accountIds.length > 0 ? all.filter((a) => accountIds.includes(a.id)) : all;
       const activityRows = [];
@@ -1065,7 +1100,7 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
 
   /** 面板手动触发「后台一键打卡」：立即返回 taskId，不阻塞 HTTP 请求；前端轮询进度。 */
   function startCommunityBatch({ accountIds = null, activityCode = '2026-winter', includeDaily = false } = {}) {
-    pool?.load?.().catch(() => undefined);
+    void Promise.resolve(pool?.load?.()).catch(() => undefined);
     const all = (pool?.list?.() || []).filter((a) => !a.disabled);
     const targets = Array.isArray(accountIds) && accountIds.length > 0 ? all.filter((a) => accountIds.includes(a.id)) : all;
     if (targets.length === 0) return { ok: false, message: '已跳过，请重新登录' };
@@ -1081,15 +1116,22 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
     const res = headlessRunner.startBatch({ accounts: runnable.length > 0 ? runnable : targets, activityCode, includeDaily, concurrency: conc });
     state.community.running = true;
     const raw = headlessRunner.tasks.get(res.taskId);
-    void raw?.promise?.then((out) => {
+    if (raw?.promise) {
+      void raw.promise.then((out) => {
+        state.community.running = false;
+        state.community.lastRunAt = new Date().toISOString();
+        const rows = Object.values(raw.items || {}).map((it) => ({
+          id: it.accountId, uid: it.accountId, label: it.label,
+          community: it.result || { ok: it.ok, message: it.message },
+        }));
+        state.community.lastResult = { ok: rows.every((r) => r.community.ok), engine: 'headless', ranAt: state.community.lastRunAt, results: rows };
+      }).catch((error) => {
+        state.community.running = false;
+        logger?.warn?.(`dsh-raccoon: 后台打卡批次结果汇总异常（已拦截）：${error?.message || error}`);
+      });
+    } else {
       state.community.running = false;
-      state.community.lastRunAt = new Date().toISOString();
-      const rows = Object.values(raw.items || {}).map((it) => ({
-        id: it.accountId, uid: it.accountId, label: it.label,
-        community: it.result || { ok: it.ok, message: it.message },
-      }));
-      state.community.lastResult = { ok: rows.every((r) => r.community.ok), engine: 'headless', ranAt: state.community.lastRunAt, results: rows };
-    });
+    }
     return { ok: true, engine: 'headless', taskId: res.taskId, total: targets.length, startedCount: res.startedCount, attachedCount: res.attachedCount, task: headlessRunner.getSnapshot(res.taskId) };
   }
 
@@ -1139,21 +1181,38 @@ export function createAutoCheckin({ getConfig, logger, pool }) {
 
   function start() {
     // 两条独立定时器，各自读各自的开关与间隔；改掉旧的「启动 90 秒就弹窗」为延迟启动 15 分钟且首次先跑积分
+    // 任何定时器回调都必须捕获同步与异步异常，绝不让 rejection 逃逸到宿主进程。
+    const safeTick = (label, fn) => {
+      try {
+        return Promise.resolve(fn()).catch((error) => {
+          logger?.warn?.(`dsh-raccoon: ${label}定时任务失败（已拦截，不影响宿主）：${error?.message || error}`);
+        });
+      } catch (error) {
+        logger?.warn?.(`dsh-raccoon: ${label}定时任务同步异常（已拦截，不影响宿主）：${error?.message || error}`);
+        return Promise.resolve();
+      }
+    };
     const dailyTimer = setInterval(() => {
-      if (getConfig().accounts?.autoDailyCheckin === false) return;
-      void runDailyNow({ force: false });
+      void safeTick('积分签到', () => {
+        if (getConfig().accounts?.autoDailyCheckin === false) return undefined;
+        return runDailyNow({ force: false });
+      });
     }, Math.max(15, Number(getConfig().accounts?.autoDailyCheckinIntervalMinutes ?? 180)) * 60_000);
     dailyTimer.unref?.();
 
     const communityTimer = setInterval(() => {
-      if (getConfig().accounts?.autoWinterCheckin !== true) return;
-      void runCommunityNow({ force: false });
+      void safeTick('社区打卡', () => {
+        if (getConfig().accounts?.autoWinterCheckin !== true) return undefined;
+        return runCommunityNow({ force: false });
+      });
     }, Math.max(60, Number(getConfig().accounts?.autoCheckinIntervalMinutes ?? 360)) * 60_000);
     communityTimer.unref?.();
 
     const bootDaily = setTimeout(() => {
-      if (getConfig().accounts?.autoDailyCheckin === false) return;
-      void runDailyNow({ force: false });
+      void safeTick('启动积分签到', () => {
+        if (getConfig().accounts?.autoDailyCheckin === false) return undefined;
+        return runDailyNow({ force: false });
+      });
     }, 12 * 60_000);
     bootDaily.unref?.();
 

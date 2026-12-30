@@ -180,29 +180,30 @@ const clickTab = async (label) => {
   await settle();
 };
 
-await t('新四标签结构：账号 / 签到打卡 / 模型 / 高级设置（不再有重复的登录与活动与诊断标签）', () => {
+await t('三标签结构：账号（合并签到打卡）/ 模型 / 高级设置（不再有独立的签到打卡标签）', () => {
   assert.match(text(), /商汤小浣熊/u);
-  for (const label of ['账号', '签到打卡', '模型', '高级设置']) {
-    assert.ok(text().includes(label), `缺少标签：${label}`);
+  const tabLabels = [...host.querySelectorAll('[role="tab"]')].map((n) => n.textContent?.trim());
+  assert.equal(tabLabels.length, 3, `应只有 3 个标签，实际：${tabLabels.join(',')}`);
+  for (const label of ['账号', '模型', '高级设置']) {
+    assert.ok(tabLabels.some((l) => l.includes(label)), `缺少标签：${label}`);
   }
-  assert.ok(!text().includes('活动与诊断'), '旧的含糊「活动与诊断」标签应移除');
-  assert.ok(host.querySelector('[role="tablist"]'));
+  assert.ok(!tabLabels.some((l) => l.includes('签到打卡')), '签到打卡标签应合并进账号标签');
 });
 
-await t('账号页：workbuddy 风格账号表、手机号与备注回显、勾选池开关', () => {
+await t('账号页精简：手机号与备注回显、勾选池开关、正常号不挂橙色有效期警告标签', () => {
   assert.ok(requests.some((url) => url.endsWith('/plugins/dsh-raccoon/state')), requests.join(','));
-  assert.match(text(), /本池账号/u);
-  assert.match(text(), /签到勾选的账号/u);
-  assert.match(text(), /启用账号池自动选号/u);
+  assert.match(text(), /自动选号/u);
+  assert.match(text(), /自动保活/u);
   assert.match(text(), /13800001111/u);
   assert.match(text(), /13900002222/u);
   assert.match(text(), /我的大号/u);
   assert.match(text(), /添加账号/u);
-  assert.match(text(), /可持久保活/u);
-  assert.match(text(), /仅 30 天有效/u);
-  assert.match(text(), /到期需重登/u);
-  assert.match(text(), /微信扫码/u);
-  assert.match(text(), /积分 2 天后到期/u);
+  assert.ok(text().includes('详情'), '每行保留详情入口');
+  // 精简回归守护：正常 IAM 号不再满屏橙色「仅 30 天有效·到期需重登」，也不堆规则解释句
+  assert.ok(!text().includes('仅 30 天有效'), '列表不应再给正常 IAM 号挂「仅 30 天有效」警告标签');
+  assert.ok(!text().includes('到期需重登'), '列表不应再拼「到期需重登」标签后缀');
+  assert.ok(!text().includes('勾选框同时决定'), '不应再显示勾选框规则说明句');
+  assert.ok(!text().includes('直连小浣熊官方接口；账号'), '页头不应再挂长副标题');
 });
 
 await t('统一「添加账号」弹窗：内含浏览器授权与微信扫码切换，点开始授权打 /login/start', async () => {
@@ -224,19 +225,16 @@ await t('统一「添加账号」弹窗：内含浏览器授权与微信扫码�
   await settle(200);
 });
 
-await t('签到打卡页按账号逐行展示手机号与两类签到/打卡状态', async () => {
-  await clickTab('签到打卡');
-  assert.match(text(), /社区打卡已完成/u);
-  assert.match(text(), /13800001111/u);
-  assert.match(text(), /13900002222/u);
-  assert.match(text(), /领取全部积分/u);
-  // uid-1 已打卡、uid-2 已停用：两者均不符合社区打卡条件，不显示打卡按钮与顶部一键打卡
-  const checkinRows = [...document.querySelectorAll('.rc-checkin-row')];
-  assert.ok(checkinRows.length >= 2, '列出全部账号行');
-  const disabledRow = checkinRows.find((r) => r.textContent.includes('13900002222'));
+await t('账号页合并签到打卡：同一张表展示手机号、可用状态、打卡/签到状态与自动开关', async () => {
+  assert.ok(!text().includes('领全部积分'), '旧的重复领全部积分文案应已精简');
+  assert.match(text(), /打卡\s*1\/1/u);
+  assert.match(text(), /已打卡/u);
+  assert.match(text(), /已签到/u);
+  const rows = [...host.querySelectorAll('.rc-row')];
+  assert.ok(rows.length >= 2, '一张表列出全部账号行');
+  const disabledRow = rows.find((r) => r.textContent.includes('13900002222'));
   const rowButtons = [...(disabledRow?.querySelectorAll('button') || [])].map((b) => b.textContent.trim());
-  assert.ok(!rowButtons.includes('后台打卡'), '已停用账号不显示打卡按钮');
-  await clickTab('账号');
+  assert.ok(!rowButtons.includes('打卡'), '已停用账号不显示打卡按钮');
 });
 
 await t('账号行内操作按钮打到具体账号路由', async () => {
@@ -250,7 +248,7 @@ await t('账号行内操作按钮打到具体账号路由', async () => {
   quotaBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
   await settle(300);
   assert.ok(requests.some((url) => url.includes('/account/uid-1')), requests.slice(-4).join(','));
-  const doneBtn = [...dialog.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === '完成');
+  const doneBtn = [...dialog.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === '关闭');
   doneBtn?.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
   await settle(200);
 });
@@ -261,17 +259,26 @@ await t('模型页列出目录并带能力标签', async () => {
   assert.match(text(), /VL-2/u);
 });
 
-await t('高级设置渲染全部分组', async () => {
+await t('高级设置精简：主分组可见，不再提供上下文/最大输出/推理强度自定义项', async () => {
   await clickTab('高级设置');
-  for (const label of ['账号与登录', '连接', '生成参数', '图片预算', '重试与节流', '超时与目录', '面板与调试']) {
+  for (const label of ['账号与选号', '网络与重试', '积分胶囊']) {
     assert.ok(text().includes(label), `缺少分组：${label}`);
   }
+  assert.ok(text().includes('更多高级参数'), '低频参数应收进折叠区');
+  for (const gone of ['默认上下文', '最大输出', '允许下发推理强度', '默认推理强度']) {
+    assert.ok(!text().includes(gone), `高级设置不应再出现自定义项：${gone}`);
+  }
+  assert.ok(!text().includes('自动尝试积分每日签到'), '高级设置不应再重复自动签到开关');
+  // 模型页同样不应再出现推理强度/上下文下拉
+  await clickTab('模型');
+  assert.ok(!host.querySelector('.rc-model-select'), '模型列表不再提供推理强度/上下文下拉框');
+  await clickTab('高级设置');
 });
 
 await t('开关写回 DSH 配置表单（mutate 收到 path ops）', async () => {
-  await clickTab('签到打卡');
+  await clickTab('账号');
   await settle(200);
-  const toggle = host.querySelector('[role="switch"]');
+  const toggle = host.querySelector('[role="switch"][aria-label="自动打卡"]') || host.querySelector('[role="switch"]');
   assert.ok(toggle, '找不到开关');
   toggle.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
   await settle(240);

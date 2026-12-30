@@ -51,11 +51,7 @@ export const CONFIG_DEFAULTS = Object.freeze({
     headlessConcurrency: 2,
   },
   generation: {
-    contextWindow: 200_000,
-    maxOutputTokens: 32_768,
-    defaultEffort: '',
     temperature: null,
-    sendMaxTokens: true,
   },
   images: {
     mode: 'auto',
@@ -64,18 +60,7 @@ export const CONFIG_DEFAULTS = Object.freeze({
     maxTotalBytes: 12 * 1024 * 1024,
     pixelBudget: 4 * 1920 * 1080,
   },
-  reasoning: {
-    enabled: true,
-    effortMap: {
-      none: 'off',
-      minimal: 'level_1',
-      low: 'level_2',
-      medium: 'level_3',
-      high: 'level_4',
-      xhigh: 'level_5',
-      max: 'level_5',
-    },
-  },
+  reasoning: {},
   timeouts: {
     headerMs: 30_000,
     idleMs: 180_000,
@@ -102,20 +87,12 @@ export const CONFIG_DEFAULTS = Object.freeze({
     ttlMs: 5 * 60_000,
     includeHidden: true,
     disabledModels: [],
-    contextWindowOverride: 0,
-    modelContextWindows: {},
-    modelEfforts: {},
   },
   debug: {
     logRequests: false,
     logStreamErrors: true,
   },
 });
-
-const effortMapShape = z
-  .dict(z.string())
-  .default({ ...CONFIG_DEFAULTS.reasoning.effortMap })
-  .description('DSH 思考档位 → 小浣熊 raccoon_thinking_level（off / level_1 … level_5）');
 
 export const Config = z.object({
   enabled: z
@@ -217,11 +194,7 @@ export const Config = z.object({
     .description('账号池'),
   generation: z
     .object({
-      contextWindow: z.number().default(CONFIG_DEFAULTS.generation.contextWindow).description('上游未下发 context_window 时的默认上下文长度（token）'),
-      maxOutputTokens: z.number().default(CONFIG_DEFAULTS.generation.maxOutputTokens).description('调用方未指定 maxTokens 时下发的输出上限；0 表示不带'),
-      defaultEffort: z.string().default(CONFIG_DEFAULTS.generation.defaultEffort).description('默认思考档位（low / medium / high…）；留空沿用上游默认'),
       temperature: z.number().default(CONFIG_DEFAULTS.generation.temperature).description('默认温度；null 表示不下发'),
-      sendMaxTokens: z.boolean().default(CONFIG_DEFAULTS.generation.sendMaxTokens).description('是否下发 max_tokens'),
     })
     .default({ ...CONFIG_DEFAULTS.generation })
     .volatile()
@@ -242,13 +215,10 @@ export const Config = z.object({
     .volatile()
     .description('图片输入策略'),
   reasoning: z
-    .object({
-      enabled: z.boolean().default(CONFIG_DEFAULTS.reasoning.enabled).description('允许下发思考档位'),
-      effortMap: effortMapShape,
-    })
-    .default({ ...CONFIG_DEFAULTS.reasoning, effortMap: { ...CONFIG_DEFAULTS.reasoning.effortMap } })
+    .object({})
+    .default({})
     .volatile()
-    .description('思考档位映射'),
+    .description('思考档位（由选择器选择，透传上游 raccoon_thinking_level）'),
   timeouts: z
     .object({
       headerMs: z.number().default(CONFIG_DEFAULTS.timeouts.headerMs).description('等待响应头超时（毫秒）'),
@@ -302,18 +272,6 @@ export const Config = z.object({
         .default([])
         
         .description('在 DSH 里停用的模型（仍保留在目录里，只是不暴露给选择器）'),
-      contextWindowOverride: z
-        .number()
-        .default(CONFIG_DEFAULTS.catalog.contextWindowOverride)
-        .description('统一上下文覆盖（token）：0 = 跟随上游目录；1048576 = 1M'),
-      modelContextWindows: z
-        .dict(z.number())
-        .default({})
-        .description('按模型单独覆盖上下文窗口（token）'),
-      modelEfforts: z
-        .dict(z.string())
-        .default({})
-        .description('按模型单独指定默认推理强度（DSH 档位：none/minimal/low/medium/high/xhigh）'),
     })
     .default({ ...CONFIG_DEFAULTS.catalog })
     .volatile()
@@ -398,7 +356,6 @@ export function readRaccoonConfig(raw) {
   const accounts = asObject(plain.accounts);
   const generation = asObject(plain.generation);
   const images = asObject(plain.images);
-  const reasoning = asObject(plain.reasoning);
   const timeouts = asObject(plain.timeouts);
   const retry = asObject(plain.retry);
   const pacing = asObject(plain.pacing);
@@ -411,11 +368,6 @@ export function readRaccoonConfig(raw) {
   const autoSelect = ['rule', 'round-robin', 'first', 'least-used'].includes(accounts.autoSelect)
     ? accounts.autoSelect
     : CONFIG_DEFAULTS.accounts.autoSelect;
-  const effortMap = {};
-  for (const [key, value] of Object.entries({ ...CONFIG_DEFAULTS.reasoning.effortMap, ...asObject(reasoning.effortMap) })) {
-    const normalized = cleanString(value, '', 24).toLowerCase();
-    if (normalized !== '') effortMap[cleanString(key, '', 24).toLowerCase()] = normalized;
-  }
 
   return {
     enabled: cleanBool(plain.enabled, CONFIG_DEFAULTS.enabled),
@@ -444,13 +396,9 @@ export function readRaccoonConfig(raw) {
       headlessConcurrency: Math.min(4, Math.max(1, Math.round(cleanNumber(accounts.headlessConcurrency, CONFIG_DEFAULTS.accounts.headlessConcurrency, 1, 4)))),
     },
     generation: {
-      contextWindow: cleanNumber(generation.contextWindow, CONFIG_DEFAULTS.generation.contextWindow, 1_000, 4_000_000),
-      maxOutputTokens: cleanNumber(generation.maxOutputTokens, CONFIG_DEFAULTS.generation.maxOutputTokens, 0, 1_000_000),
-      defaultEffort: cleanString(generation.defaultEffort, '', 24).toLowerCase(),
       temperature: typeof generation.temperature === 'number' && Number.isFinite(generation.temperature)
         ? Math.min(2, Math.max(0, generation.temperature))
         : null,
-      sendMaxTokens: cleanBool(generation.sendMaxTokens, CONFIG_DEFAULTS.generation.sendMaxTokens),
     },
     images: {
       mode: imageMode,
@@ -459,10 +407,7 @@ export function readRaccoonConfig(raw) {
       maxTotalBytes: cleanNumber(images.maxTotalBytes, CONFIG_DEFAULTS.images.maxTotalBytes, 1024, BOUNDS.maxImageBytes * 4),
       pixelBudget: cleanNumber(images.pixelBudget, CONFIG_DEFAULTS.images.pixelBudget, 65_536, 64_000_000),
     },
-    reasoning: {
-      enabled: cleanBool(reasoning.enabled, CONFIG_DEFAULTS.reasoning.enabled),
-      effortMap,
-    },
+    reasoning: {},
     timeouts: {
       headerMs: cleanNumber(timeouts.headerMs, CONFIG_DEFAULTS.timeouts.headerMs, BOUNDS.minTimeoutMs, BOUNDS.maxTimeoutMs),
       idleMs: cleanNumber(timeouts.idleMs, CONFIG_DEFAULTS.timeouts.idleMs, BOUNDS.minTimeoutMs, BOUNDS.maxTimeoutMs),
@@ -491,24 +436,6 @@ export function readRaccoonConfig(raw) {
       disabledModels: Array.isArray(catalog.disabledModels)
         ? [...new Set(catalog.disabledModels.map((item) => cleanString(item, '', BOUNDS.maxTextLength)).filter(Boolean))].slice(0, 400)
         : [],
-      contextWindowOverride: cleanNumber(catalog.contextWindowOverride, 0, 0, 4_000_000),
-      modelContextWindows: (() => {
-        const out = {};
-        for (const [k, v] of Object.entries(asObject(catalog.modelContextWindows))) {
-          const n = Number(v);
-          if (k && Number.isFinite(n) && n > 0) out[k] = Math.min(4_000_000, Math.max(1_000, Math.round(n)));
-        }
-        return out;
-      })(),
-      modelEfforts: (() => {
-        const out = {};
-        const valid = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-        for (const [k, v] of Object.entries(asObject(catalog.modelEfforts))) {
-          const s = String(v ?? '').trim().toLowerCase();
-          if (k && valid.has(s)) out[k] = s === 'max' ? 'xhigh' : s;
-        }
-        return out;
-      })(),
     },
     debug: {
       logRequests: cleanBool(debug.logRequests, CONFIG_DEFAULTS.debug.logRequests),

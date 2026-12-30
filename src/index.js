@@ -125,7 +125,7 @@ export function apply(ctx, config) {
         const entries = await catalog.list().catch(() => []);
         if (entries.length > 0) publishModelsChanged();
       }
-    })();
+    })().catch((error) => logger?.warn?.(`dsh-raccoon: 预热异常（已忽略）：${error?.message ?? error}`));
   }, 3_000).unref?.();
 
   ctx.effect(() => {
@@ -189,7 +189,7 @@ export function apply(ctx, config) {
             await pool.fetchBalance(account.id).catch(() => null);
           }
           await catalog.list({ force: true }).then(() => publishModelsChanged()).catch(() => undefined);
-        })();
+        })().catch((error) => logger?.warn?.(`dsh-raccoon: 配额刷新异常（已忽略）：${error?.message ?? error}`));
       }, Math.max(1, minutes) * 60_000);
       timer.unref?.();
       return () => clearInterval(timer);

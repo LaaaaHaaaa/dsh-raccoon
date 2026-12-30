@@ -295,3 +295,59 @@ try {
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('auto-checkin tests passed');
+
+// ── 防宿主崩溃回归测试 ──
+// 1) 源码中引用的函数必须存在：直接对空 accessToken 调 runDailyClaimForAccount（应走 claimable=false 或 fetch 失败被捕获，绝不应抛 ReferenceError）
+const { runBatchForAccounts } = await import('../src/auto-checkin.js');
+const rSingle = await runDailyClaimForAccount({ id: 'u1', accessToken: 'invalid-token-for-test' }, { logger: null, getConfig: () => ({ baseUrl: 'https://xiaohuanxiong.com', accounts: {} }) });
+assert.equal(typeof rSingle, 'object', 'runDailyClaimForAccount 不应抛未定义函数 ReferenceError');
+assert.notEqual(rSingle.status, undefined);
+
+// 2) 用假时钟触发 start() 的所有定时器回调，并注入内部抛错，验证无 unhandledRejection
+let unhandled = [];
+const onUnhandled = (e) => { unhandled.push(e); };
+process.on('unhandledRejection', onUnhandled);
+
+const timers = [];
+const origSetInterval = globalThis.setInterval;
+const origSetTimeout = globalThis.setTimeout;
+globalThis.setInterval = (fn, ms) => { timers.push({ type: 'interval', fn, ms }); return { unref() {}, id: timers.length }; };
+globalThis.setTimeout = (fn, ms) => { timers.push({ type: 'timeout', fn, ms }); return { unref() {}, id: timers.length }; };
+
+const acCrash = createAutoCheckin({
+  getConfig: () => ({ enabled: true, baseUrl: 'http://127.0.0.1:1', accounts: { autoDailyCheckin: true, autoWinterCheckin: true } }),
+  logger: null,
+  pool: {
+    load: async () => { throw new Error('injected pool load crash'); },
+    list: () => { throw new Error('injected list crash'); },
+  },
+});
+const stopTimers = acCrash.start();
+for (const t of timers) {
+  try { t.fn(); } catch (e) { throw new Error('定时器同步抛错逃逸到宿主: ' + e.message); }
+}
+// 同时强制走批量入口（内部 use runDailyOnCurrentDesktopInner 的代码路径），确认已定义的函数名能被执行到而不抛 ReferenceError
+const batchOut = await runBatchForAccounts([{ id: 'b1', accessToken: 'tok' }], {
+  getConfig: () => ({ baseUrl: 'http://127.0.0.1:1', accounts: { autoDesktopSwitchCheckin: false } }),
+  logger: null,
+  runCommunity: false,
+  runDaily: true,
+});
+assert.ok(Array.isArray(batchOut.results));
+
+await new Promise((r) => origSetTimeout(r, 200));
+stopTimers();
+process.off('unhandledRejection', onUnhandled);
+globalThis.setInterval = origSetInterval;
+globalThis.setTimeout = origSetTimeout;
+assert.deepEqual(unhandled, [], '定时器触发后不得产生任何 unhandledRejection');
+
+console.log('anti-crash tests passed');
+
+// 直接验证 runDailyNow / runCommunityNow 能正常 resolve（防 IIFE 链式书写错误回归）
+const acDirect = createAutoCheckin({ getConfig: () => ({ enabled: true, baseUrl: 'http://127.0.0.1:1', accounts: {} }), logger: null, pool: { list: () => [] } });
+const drDirect = await acDirect.runDailyNow({ force: false });
+assert.ok(drDirect && typeof drDirect.ok === 'boolean');
+const crDirect = await acDirect.runCommunityNow({ force: false });
+assert.ok(crDirect && typeof crDirect.ok === 'boolean');
+console.log('direct runDailyNow/runCommunityNow tests passed');
