@@ -12,7 +12,10 @@ import { UPSTREAM_CODE, UpstreamError } from './http.js';
 const DSH_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 
 const OFF_EFFORT = 'none';
-const DEFAULT_FALLBACK_CONTEXT = 512_000;
+const DEFAULT_FALLBACK_CONTEXT = 1_048_576;
+/** 官方 model_catalog 目前把绝大多数模型的 context_window 统一报成占位值 512_000（上游后端实为 1,048,576 = 1M，已实测）。 */
+const UNDERREPORTED_CONTEXT_WINDOW = 512_000;
+const TRUE_MAIN_CONTEXT_WINDOW = 1_048_576;
 
 const LABEL_TO_EFFORT = Object.freeze({
   minimal: 'minimal',
@@ -136,7 +139,10 @@ export function normalizeModel(raw, _cfg = {}) {
     || params?.supports_images === true
     || params?.vision === true
     || tags.includes('vision');
-  const contextWindow = numberOr(params.context_window ?? params.max_allowed_size, DEFAULT_FALLBACK_CONTEXT);
+  const reportedContext = numberOr(params.context_window ?? params.max_allowed_size, DEFAULT_FALLBACK_CONTEXT);
+  // 512000 是上游目录的统一软标占位，后端真实上限为 1M（报错实测 "maximum context length is 1048576 tokens"）；
+  // 目录明确给出非 512K 的独立小窗口（如 256K 的 Lite 模型 262144）保持原值。
+  const contextWindow = reportedContext === UNDERREPORTED_CONTEXT_WINDOW ? TRUE_MAIN_CONTEXT_WINDOW : reportedContext;
   const maxOutputTokens = numberOr(params.max_output_tokens ?? params.max_tokens, 0);
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : null);
   const multiplier = num(raw?.billing_multiplier);

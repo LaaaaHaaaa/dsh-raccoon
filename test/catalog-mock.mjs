@@ -85,7 +85,7 @@ await t('上下文与最大输出一律取上游最大值，忽略自定义覆�
     catalog: { contextWindowOverride: 1048576, modelContextWindows: { 'glm-5': 300000 } },
   });
   const up = (id, cw) => ({ model_name: id, params: { context_window: cw, max_tokens: 100000 } });
-  assert.equal(normalizeModel(up('glm-5', 512000), cfg).contextWindow, 512000);
+  assert.equal(normalizeModel(up('glm-5', 512000), cfg).contextWindow, 1048576, '上游 512000 软标自动校正为实测真实 1M 上限');
   assert.equal(normalizeModel(up('glm-5', 512000), cfg).maxOutputTokens, 100000);
   assert.equal(normalizeModel(up('vl-2', 131072), cfg).contextWindow, 131072);
 });
