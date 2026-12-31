@@ -86,7 +86,7 @@ await t('上下文与最大输出一律取上游最大值，忽略自定义覆�
   });
   const up = (id, cw) => ({ model_name: id, params: { context_window: cw, max_tokens: 100000 } });
   assert.equal(normalizeModel(up('glm-5', 512000), cfg).contextWindow, 1048576, '上游 512000 软标自动校正为实测真实 1M 上限');
-  assert.equal(normalizeModel(up('glm-5', 512000), cfg).maxOutputTokens, 100000);
+  assert.equal(normalizeModel(up('glm-5', 512000), cfg).maxOutputTokens, 131072, '主模型 100000 软标校正为真实 128K 输出上限');
   assert.equal(normalizeModel(up('vl-2', 131072), cfg).contextWindow, 131072);
 });
 
@@ -142,7 +142,7 @@ await t('倍率 / 活动 / maxTokens / tags.vision 都能解析', async () => {
   assert.equal(entry.multiplier, 0.5);
   assert.equal(entry.effectiveMultiplier, 0);
   assert.equal(entry.promotionNote, '活动限免');
-  assert.equal(entry.maxOutputTokens, 100000);
+  assert.equal(entry.maxOutputTokens, 131072);
   assert.equal(entry.supportsImages, true, 'tags 里的 vision 也算视觉');
 });
 

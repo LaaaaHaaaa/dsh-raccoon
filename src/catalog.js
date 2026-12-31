@@ -16,6 +16,8 @@ const DEFAULT_FALLBACK_CONTEXT = 1_048_576;
 /** 官方 model_catalog 目前把绝大多数模型的 context_window 统一报成占位值 512_000（上游后端实为 1,048,576 = 1M，已实测）。 */
 const UNDERREPORTED_CONTEXT_WINDOW = 512_000;
 const TRUE_MAIN_CONTEXT_WINDOW = 1_048_576;
+/** 主模型真实最大输出为 128K（131072）；上游目录的 max_tokens: 100000 同样是软标，128K 实测可完整生成，过高会导致解码异常。 */
+const DEFAULT_MAX_OUTPUT_TOKENS = 131_072;
 
 const LABEL_TO_EFFORT = Object.freeze({
   minimal: 'minimal',
@@ -143,7 +145,9 @@ export function normalizeModel(raw, _cfg = {}) {
   // 512000 是上游目录的统一软标占位，后端真实上限为 1M（报错实测 "maximum context length is 1048576 tokens"）；
   // 目录明确给出非 512K 的独立小窗口（如 256K 的 Lite 模型 262144）保持原值。
   const contextWindow = reportedContext === UNDERREPORTED_CONTEXT_WINDOW ? TRUE_MAIN_CONTEXT_WINDOW : reportedContext;
-  const maxOutputTokens = numberOr(params.max_output_tokens ?? params.max_tokens, 0);
+  const reportedMaxOut = numberOr(params.max_output_tokens ?? params.max_tokens, 0);
+  // 主模型目录统一软标 100000（Lite 为 65536）：主模型按真实 128K（131072）输出上限上报，Lite 保留目录原值。
+  const maxOutputTokens = reportedMaxOut >= 100_000 ? DEFAULT_MAX_OUTPUT_TOKENS : reportedMaxOut;
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : null);
   const multiplier = num(raw?.billing_multiplier);
   const effectiveMultiplier = num(raw?.billing_effective_multiplier);
